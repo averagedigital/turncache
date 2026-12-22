@@ -94,9 +94,10 @@ impl Stream {
                             item["response"]["status"] == "completed",
                             "incomplete response"
                         );
-                        self.content.clear();
                         if item["response"].get("output").is_some() {
                             self.content = final_message(&item["response"])?;
+                        } else {
+                            ensure!(self.content.is_empty(), "missing final output");
                         }
                         self.usage = item["response"]["usage"].clone();
                         self.done = true;
@@ -108,8 +109,14 @@ impl Stream {
                     | "error" => bail!("provider stopped: {kind}"),
                     _ => {}
                 }
-            } else if let Some(s) = item["choices"][0]["delta"]["content"].as_str() {
-                self.content.push_str(s);
+            } else {
+                if let Some(s) = item["choices"][0]["delta"]["content"].as_str() {
+                    self.content.push_str(s);
+                }
+                ensure!(
+                    item["choices"][0]["finish_reason"] != "length",
+                    "incomplete model reply"
+                );
             }
             if item["usage"].is_object() {
                 self.usage = item["usage"].clone();
@@ -175,68 +182,87 @@ pub async fn request(
         responses,
         ..Default::default()
     };
-    let mut last = 0;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    let work = async {
-        *started = Some(std::time::Instant::now());
-        let mut response = req.send().await?;
-        if plan && let Err(e) = response.error_for_status_ref() {
-            if let Ok(v) = response.json::<Value>().await {
-                check_limit(&v["error"])?;
-            }
-            return Err(e.into());
-        }
-        response.error_for_status_ref()?;
-        if plan
-            || response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.starts_with("text/event-stream"))
-        {
-            while let Some(bytes) = response.chunk().await? {
-                if tx.send(bytes.to_vec()).await.is_err() {
-                    break;
-                }
-            }
-            Ok::<_, anyhow::Error>(None)
-        } else {
-            let value: Value = response.json().await?;
-            if responses {
-                let text = final_message(&value)?;
-                return Ok(Some((text, value["usage"].clone())));
-            }
-            let text = value["choices"][0]["message"]["content"]
-                .as_str()
-                .context("missing model content")?;
-            Ok(Some((text.to_owned(), value["usage"].clone())))
+    let mut tick = tokio::time::interval(Duration::from_millis(32));
+    *started = Some(std::time::Instant::now());
+    let work = req.send();
+    tokio::pin!(work);
+    let mut response = loop {
+        tokio::select! {
+            result=&mut work=>break result?,
+            _=tick.tick()=>ui.tick(Duration::ZERO)?,
         }
     };
-    tokio::pin!(work);
-    let mut tick = tokio::time::interval(Duration::from_millis(32));
-    loop {
-        tokio::select! {
-            result=&mut work=>{
-                if let Some(v)=result?{return Ok(v)}
-                while let Ok(bytes)=rx.try_recv(){stream.push(&bytes)?;}
-                if !stream.done {bail!("incomplete response stream")}
-                break
+    if plan && let Err(e) = response.error_for_status_ref() {
+        if let Ok(v) = response.json::<Value>().await {
+            check_limit(&v["error"])?;
+        }
+        return Err(e.into());
+    }
+    response.error_for_status_ref()?;
+    let events = plan
+        || response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with("text/event-stream"));
+    if !events {
+        let json = response.json::<Value>();
+        tokio::pin!(json);
+        let value = loop {
+            tokio::select! {
+                result=&mut json=>break result?,
+                _=tick.tick()=>ui.tick(Duration::ZERO)?,
             }
-            Some(bytes)=rx.recv()=>{
-                stream.push(&bytes)?;
-                if stream.done{break}
-            }
-            _=tick.tick()=>{
-                if last!=stream.content.len(){
-                    last=stream.content.len();
-                    ui.stream=stream.content.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
-                    ui.redraw()?;
+        };
+        let reply = if responses {
+            (final_message(&value)?, value["usage"].clone())
+        } else {
+            if value["choices"][0]["finish_reason"] == "length" {
+                if let Some(text) = value["choices"][0]["message"]["content"].as_str() {
+                    ui.interrupted(text);
                 }
-                ui.tick(Duration::ZERO)?;
+                bail!("incomplete model reply");
+            }
+            (
+                value["choices"][0]["message"]["content"]
+                    .as_str()
+                    .context("missing model content")?
+                    .to_owned(),
+                value["usage"].clone(),
+            )
+        };
+        return Ok(reply);
+    }
+    let mut last = 0;
+    let mut written = 0;
+    let result:Result<()>=async {
+        while !stream.done {
+            tokio::select!{
+                bytes=response.chunk()=>{
+                    let parsed=stream.push(&bytes?.context("incomplete response stream")?);
+                    if let Some(save)=&mut ui.autosave && let Some(text)=crate::commands::answer_text(&stream.content) && text.len()>written && !stream.done {
+                        use std::io::Write;
+                        save.draft.write_all(&text.as_bytes()[written..])?;
+                        written=text.len();
+                    }
+                    parsed?;
+                }
+                _=tick.tick()=>{
+                    if last!=stream.content.len(){
+                        last=stream.content.len();
+                        ui.preview(&stream.content);
+                    }
+                    ui.tick(Duration::ZERO)?;
+                }
             }
         }
+        ensure!(!stream.content.is_empty(),"no final answer");
+        Ok(())
+    }.await;
+    if let Err(error) = result {
+        ui.interrupted(&stream.content);
+        return Err(error);
     }
-    ensure!(!stream.content.is_empty(), "no final answer");
     Ok((stream.content, stream.usage))
 }
 

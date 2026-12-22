@@ -66,6 +66,8 @@ struct Totals {
     missing_usage_calls: u64,
     model_ms: u128,
     context_bytes: usize,
+    instruction_bytes: usize,
+    shared_prefix_bytes: usize,
     #[serde(flatten)]
     tokens: Tokens,
     replays: u64,
@@ -74,7 +76,36 @@ struct Totals {
     commands: u64,
 }
 
+#[derive(Default)]
+struct Prefix {
+    system: String,
+    prompt: String,
+}
+impl Prefix {
+    fn observe(&mut self, system: String, prompt: String) -> usize {
+        let shared = if self.system == system {
+            system.len()
+                + self
+                    .prompt
+                    .bytes()
+                    .zip(prompt.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+        } else {
+            self.system
+                .bytes()
+                .zip(system.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        *self = Self { system, prompt };
+        shared
+    }
+}
+
 pub struct Metrics {
+    previous: Prefix,
+    destination: String,
     file: File,
     started: Instant,
     totals: Totals,
@@ -92,6 +123,8 @@ impl Metrics {
             .tempfile_in(dir)?
             .keep()?;
         let mut m = Self {
+            previous: Prefix::default(),
+            destination: String::new(),
             file,
             started: Instant::now(),
             totals: Totals::default(),
@@ -113,7 +146,8 @@ impl Metrics {
         &mut self,
         args: &Args,
         usage: Option<&Value>,
-        bytes: usize,
+        system: String,
+        prompt: String,
         ms: u128,
     ) -> Result<()> {
         let provider = match args.provider {
@@ -132,6 +166,16 @@ impl Metrics {
         v["autonomous"] = json!(args.autonomous);
         v["provider"] = json!(provider);
         v["ok"] = json!(usage.is_some());
+        let bytes = prompt.len();
+        let instructions = system.len();
+        let destination = format!("{} {:?}", args.destination(), v["model"]);
+        if self.destination != destination {
+            self.previous = Prefix::default();
+            self.destination = destination;
+        }
+        let shared = self.previous.observe(system, prompt);
+        v["shared_prefix_bytes"] = json!(shared);
+        v["instruction_bytes"] = json!(instructions);
         v["context_bytes"] = json!(bytes);
         v["model_ms"] = json!(ms);
         self.write(&v)?;
@@ -146,6 +190,8 @@ impl Metrics {
         t.calls += 1;
         t.failed_calls += u64::from(usage.is_none());
         t.context_bytes += bytes;
+        t.shared_prefix_bytes += shared;
+        t.instruction_bytes += instructions;
         t.model_ms += ms;
         Ok(())
     }
@@ -228,4 +274,12 @@ mod tests {
         assert_eq!(t.input_tokens, Some(100));
         assert_eq!(t.hit_rate(), Some(0.8));
     }
+}
+
+#[test]
+fn prefix_measures_exact_bytes_and_resets_on_changed_instructions() {
+    let mut prefix = Prefix::default();
+    assert_eq!(prefix.observe("sys".into(), "абв".into()), 0);
+    assert_eq!(prefix.observe("sys".into(), "аб!".into()), 7);
+    assert_eq!(prefix.observe("syX".into(), "аб!".into()), 2);
 }
