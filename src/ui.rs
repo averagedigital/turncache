@@ -15,12 +15,33 @@ use std::{
 };
 use unicode_width::UnicodeWidthChar;
 
-pub const COMMANDS: &str = "/workflows /model /endpoint /exec /jobs /stop /logs /memory /history /save /sessions /resume /new /help /quit";
-const MINT: Color = Color::Rgb(76, 216, 176);
-const FADE: Color = Color::Rgb(139, 151, 171);
-const SKY: Color = Color::Rgb(119, 187, 255);
-const GOLD: Color = Color::Rgb(247, 188, 104);
-const RED: Color = Color::Rgb(247, 119, 124);
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/model", "Switch model"),
+    ("/status", "Show provider, model and session"),
+    ("/login", "Sign in with ChatGPT"),
+    ("/usage", "Show latest token usage"),
+    ("/new", "Start a new session"),
+    ("/resume", "Resume a saved session"),
+    ("/sessions", "List saved sessions"),
+    ("/save", "Save session by name"),
+    ("/exec", "Run a command locally"),
+    ("/logs", "Read output · r1:5-12"),
+    ("/history", "List command results"),
+    ("/memory", "Show pinned context"),
+    ("/jobs", "List background jobs"),
+    ("/stop", "Stop a job · j1"),
+    ("/workflows", "List or inspect workflows"),
+    ("/endpoint", "Show or set HTTP endpoint"),
+    ("/clear", "Start a new session"),
+    ("/help", "Show commands and examples"),
+    ("/quit", "Exit Turncache"),
+    ("/exit", "Exit Turncache"),
+];
+const WHITE: Color = Color::Rgb(250, 248, 248);
+const FADE: Color = Color::Rgb(169, 164, 168);
+const ROSE: Color = Color::Rgb(255, 176, 178);
+const RED: Color = Color::Rgb(255, 76, 83);
+const SELECTED: Color = Color::Rgb(93, 20, 29);
 
 pub fn usage(v: &serde_json::Value) -> String {
     v.as_u64().map_or_else(|| "—".into(), |n| n.to_string())
@@ -52,7 +73,11 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 
 fn style(line: &str) -> Line<'_> {
     if let Some((id, details)) = line.split_once("  ·  exit ") {
-        let status = if details.starts_with("0 ") { MINT } else { RED };
+        let status = if details.starts_with("0 ") {
+            WHITE
+        } else {
+            RED
+        };
         return Line::from(vec![
             id.bold().fg(status),
             "  ·  exit ".fg(FADE),
@@ -60,27 +85,27 @@ fn style(line: &str) -> Line<'_> {
         ]);
     }
     let color = if line.starts_with('+') {
-        MINT
+        WHITE
     } else if line.starts_with('-') || line.starts_with("Error") {
         RED
     } else if line.starts_with("›") || line.starts_with("◆") || line.starts_with("@@") {
-        SKY
+        ROSE
     } else if line.starts_with("Run ") || line.starts_with("Replace ") || line.starts_with("Read ")
     {
-        GOLD
+        RED
     } else if line.starts_with('#') {
-        return Line::from(line.bold().fg(MINT));
+        return Line::from(line.bold().fg(WHITE));
     } else if line.starts_with("  │") || line.starts_with("  ╰") {
-        SKY
+        ROSE
     } else if line.contains(" · ") {
         FADE
     } else {
-        Color::Reset
+        WHITE
     };
     Line::from(
         line.split_inclusive('`')
             .enumerate()
-            .map(|(i, s)| if i % 2 == 1 { s.fg(MINT) } else { s.fg(color) })
+            .map(|(i, s)| if i % 2 == 1 { s.fg(WHITE) } else { s.fg(color) })
             .collect::<Vec<_>>(),
     )
 }
@@ -95,6 +120,9 @@ pub struct Ui {
     pub meter: String,
     pub stream: String,
     pub pending: String,
+    pub models: Vec<(String, String)>,
+    pub subscription: bool,
+    choice: usize,
     input: String,
     cursor: usize,
     scroll: usize,
@@ -172,14 +200,50 @@ impl Ui {
         self.dirty = false;
         Ok(())
     }
+    pub fn pick_model(&mut self) {
+        self.input = "/model ".into();
+        self.cursor = self.input.len();
+        self.choice = 0;
+        self.dirty = true;
+    }
+    fn choices(&self) -> Vec<(&str, &str)> {
+        if self.busy || self.confirm || !self.input.starts_with('/') {
+            return Vec::new();
+        }
+        if let Some(prefix) = self.input.strip_prefix("/model ") {
+            let mut rows: Vec<_> = self
+                .models
+                .iter()
+                .filter(|(id, _)| id.starts_with(prefix))
+                .map(|(id, name)| (id.as_str(), name.as_str()))
+                .collect();
+            if let Some(i) = rows.iter().position(|(id, _)| *id == prefix) {
+                rows.swap(0, i);
+            }
+            return rows;
+        }
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|(cmd, _)| {
+                cmd.starts_with(&self.input) && !(self.subscription && *cmd == "/endpoint")
+            })
+            .collect()
+    }
     fn render(&self, f: &mut Frame) {
         let w = usize::from(f.area().width.saturating_sub(4)).max(1);
         let input = wrapped(&self.input, w);
         let rows = input.len().clamp(1, 5);
-        let [head, body, bar, edit, foot] = Layout::vertical([
+        let choices = self.choices();
+        let size = choices
+            .len()
+            .min(7)
+            .min(f.area().height.saturating_sub(7 + rows as u16) as usize);
+        let [head, body, bar, menu, edit, foot] = Layout::vertical([
             C::Length(2),
             C::Min(1),
             C::Length(1),
+            C::Length(size as u16),
             C::Length(rows as u16 + 2),
             C::Length(1),
         ])
@@ -190,10 +254,11 @@ impl Ui {
             .unwrap_or_default();
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                " ◈  turncache  ".bold().fg(MINT),
-                clean(&self.model).fg(SKY),
+                " ◆ ".bold().fg(RED),
+                " turncache  ".bold().fg(WHITE),
+                clean(&self.model).fg(WHITE),
                 if self.autonomous {
-                    "   AUTO".bold().fg(GOLD)
+                    "   AUTO".bold().fg(RED)
                 } else {
                     "   ASK".fg(FADE)
                 },
@@ -234,11 +299,11 @@ impl Ui {
             body,
         );
         let (label, tint) = if self.confirm {
-            ("APPROVE  y / N", GOLD)
+            ("APPROVE  y / N", RED)
         } else if self.busy {
-            ("WORKING", SKY)
+            ("WORKING", ROSE)
         } else {
-            ("READY", MINT)
+            ("READY", WHITE)
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -247,6 +312,32 @@ impl Ui {
             ])),
             bar,
         );
+        if size > 0 {
+            let start = (self.choice + 1).saturating_sub(size);
+            let width = choices
+                .iter()
+                .map(|(name, _)| name.len())
+                .max()
+                .unwrap_or(0)
+                .min(28);
+            let items = choices
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(size)
+                .map(|(i, (name, hint))| {
+                    let active = i == self.choice;
+                    let marker = if active { " › " } else { "   " };
+                    let row = Line::from(vec![
+                        marker.fg(RED).bold(),
+                        format!("{name:width$}  ").fg(WHITE).bold(),
+                        hint.fg(if active { WHITE } else { FADE }),
+                    ]);
+                    if active { row.bg(SELECTED) } else { row }
+                })
+                .collect::<Vec<_>>();
+            f.render_widget(Paragraph::new(items), menu);
+        }
         let prefix = wrapped(&self.input[..self.cursor], w);
         let start = prefix.len().saturating_sub(rows);
         let mut editor = input
@@ -257,17 +348,17 @@ impl Ui {
             .map(|(i, l)| {
                 Line::from(vec![
                     if i == 0 {
-                        " › ".bold().fg(tint)
+                        " › ".bold().fg(RED)
                     } else {
                         "   ".into()
                     },
-                    l.as_str().into(),
+                    l.as_str().fg(WHITE),
                 ])
             })
             .collect::<Vec<_>>();
         if self.input.is_empty() && !self.confirm {
             editor = vec![Line::from(vec![
-                " › ".bold().fg(tint),
+                " › ".bold().fg(RED),
                 "Ask a question or type /help".fg(FADE),
             ])];
         }
@@ -275,11 +366,13 @@ impl Ui {
             Paragraph::new(editor).block(
                 Block::default()
                     .borders(Borders::TOP | Borders::BOTTOM)
-                    .border_style(tint),
+                    .border_style(RED),
             ),
             edit,
         );
-        let help = if self.confirm {
+        let help = if size > 0 {
+            "  ↑↓ select   Enter choose   Tab fill   Esc cancel"
+        } else if self.confirm {
             "  y approve    n decline    PgUp review"
         } else if self.busy {
             "  Esc stop    Enter steer    PgUp scroll"
@@ -298,6 +391,7 @@ impl Ui {
     fn key(&mut self, e: Event) -> Result<Option<String>> {
         self.dirty = true;
         if let Event::Paste(text) = e {
+            self.choice = 0;
             if !self.confirm {
                 let s = clean(&text.replace('\r', "\n"));
                 self.input.insert_str(self.cursor, &s);
@@ -310,6 +404,39 @@ impl Ui {
             return Ok(None);
         }
         let ctrl = k.modifiers.contains(M::CONTROL);
+        if matches!(k.code, K::Up | K::Down | K::Tab | K::Enter) && k.modifiers.is_empty() {
+            let choices = self.choices();
+            if !choices.is_empty() {
+                let n = choices.len();
+                match k.code {
+                    K::Up => {
+                        self.choice = (self.choice + n - 1) % n;
+                        return Ok(None);
+                    }
+                    K::Down => {
+                        self.choice = (self.choice + 1) % n;
+                        return Ok(None);
+                    }
+                    _ => {
+                        let name = choices[self.choice.min(n - 1)].0;
+                        let needs_arg =
+                            matches!(name, "/exec" | "/logs" | "/stop" | "/save" | "/resume");
+                        self.input = if name.starts_with('/') {
+                            name.to_string()
+                        } else {
+                            format!("/model {name}")
+                        };
+                        if k.code == K::Tab || needs_arg {
+                            self.input.push(' ');
+                            self.cursor = self.input.len();
+                            self.choice = 0;
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        self.choice = 0;
         match k.code {
             K::PageUp => self.scroll = self.scroll.saturating_add(8).min(10000),
             K::PageDown => self.scroll = self.scroll.saturating_sub(8),
@@ -347,18 +474,6 @@ impl Ui {
                     self.index = self.history.len();
                 }
                 return Ok(Some(s));
-            }
-            K::Tab => {
-                let matches = COMMANDS
-                    .split_whitespace()
-                    .filter(|s| s.starts_with(&self.input))
-                    .collect::<Vec<_>>();
-                if let [s] = matches.as_slice() {
-                    self.input = format!("{s} ");
-                    self.cursor = self.input.len();
-                } else if !matches.is_empty() {
-                    self.log(matches.join("  "));
-                }
             }
             K::Up | K::Down => {
                 self.index = if k.code == K::Up {
@@ -406,6 +521,24 @@ impl Ui {
             return self.key(event::read()?);
         }
         Ok(None)
+    }
+    pub fn wait_for_login(&mut self) -> Result<()> {
+        let delay = Duration::from_millis(50);
+        if self.term.is_none() {
+            std::thread::sleep(delay);
+        } else if event::poll(delay)? {
+            match event::read()? {
+                Event::Resize(..) => self.redraw()?,
+                Event::Key(k)
+                    if k.code == K::Esc
+                        || (k.code == K::Char('c') && k.modifiers.contains(M::CONTROL)) =>
+                {
+                    bail!("login cancelled")
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
     pub fn tick(&mut self, wait: Duration) -> Result<()> {
         if self.term.is_none() {
@@ -483,8 +616,65 @@ mod presentation {
     use super::*;
     #[test]
     fn unified_diff_and_commands_have_distinct_colors() {
-        assert_eq!(style("+updated").spans[0].style.fg, Some(MINT));
+        assert_eq!(style("+updated").spans[0].style.fg, Some(WHITE));
         assert_eq!(style("-removed").spans[0].style.fg, Some(RED));
-        assert_eq!(style("@@ -1 +1 @@").spans[0].style.fg, Some(SKY));
+        assert_eq!(style("@@ -1 +1 @@").spans[0].style.fg, Some(ROSE));
     }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    fn press(ui: &mut Ui, key: K) -> Option<String> {
+        ui.key(Event::Key(event::KeyEvent::new(key, M::NONE)))
+            .unwrap()
+    }
+    #[test]
+    fn live_matches_do_not_pollute_history() {
+        let mut ui = Ui::default();
+        for c in "/mo".chars() {
+            press(&mut ui, K::Char(c));
+        }
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(54, 14)).unwrap();
+        term.draw(|f| ui.render(f)).unwrap();
+        let screen = format!("{:?}", term.backend().buffer());
+        assert!(
+            screen.contains("/model") && screen.contains("Switch model"),
+            "{screen}"
+        );
+        press(&mut ui, K::Tab);
+        assert_eq!(ui.input, "/model ");
+        assert!(ui.lines.is_empty());
+    }
+    #[test]
+    fn arrows_pick_command_and_history_works_after_submission() {
+        let mut ui = Ui::default();
+        press(&mut ui, K::Char('/'));
+        press(&mut ui, K::Down);
+        assert_eq!(press(&mut ui, K::Enter).as_deref(), Some("/status"));
+        press(&mut ui, K::Up);
+        assert_eq!(ui.input, "/status");
+    }
+}
+
+#[test]
+fn model_picker_prefers_exact_id_and_supports_arrow_selection() {
+    let mut ui = Ui::default();
+    ui.models = vec![
+        ("alpha-mini".into(), "Mini".into()),
+        ("alpha".into(), "Alpha".into()),
+    ];
+    let key = |key| Event::Key(event::KeyEvent::new(key, M::NONE));
+    ui.pick_model();
+    ui.key(Event::Paste("alpha".into())).unwrap();
+    assert_eq!(
+        ui.key(key(K::Enter)).unwrap().as_deref(),
+        Some("/model alpha")
+    );
+    ui.pick_model();
+    ui.key(key(K::Down)).unwrap();
+    assert_eq!(
+        ui.key(key(K::Enter)).unwrap().as_deref(),
+        Some("/model alpha")
+    );
 }
