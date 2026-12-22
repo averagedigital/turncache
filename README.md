@@ -1,6 +1,6 @@
 # Turncache
 
-A Rust terminal agent for Unix. Command output is visible to the model for one turn. Keep a few lines, pipe an old result into a new command, or rerun a command and show only the changes.
+A Rust terminal agent for Unix. New command output is visible for one turn. Repeated fragments can stay in a small working set. Keep a few lines, pipe an old result into a new command, or rerun a command and show only the changes.
 
 ## Start
 
@@ -42,22 +42,24 @@ Remote URLs require HTTPS. The configured remote endpoint receives the bearer to
 
 ## Terminal
 
-Type `/` to filter commands as you type. Up and Down select a match, Tab fills the input and Enter chooses it. Esc clears the input. Outside the menu, Up and Down recall history. Alt+Enter inserts a newline. Page Up and Page Down scroll. Ctrl+P lists sessions. Esc cancels an active request or foreground command. During a response, submit an instruction to steer the next model call.
+Type `/` to filter commands as you type. Up and Down select a match, Tab fills the input and Enter chooses it. Ctrl+A selects the draft. Ctrl+U clears it. Esc clears idle input. Outside the menu, Up and Down recall history. Alt+Enter inserts a newline. Page Up and Page Down scroll. Left at the start of the input or Ctrl+P opens recent chats grouped by project. Right or Esc closes the panel. Use + and - to resize, Space to fold a project and Enter to open a chat. Esc cancels an active request or foreground command. During a response, submit an instruction to steer the next model call. Slash commands wait until the task ends. In a review, press 1 to allow or 2 to decline. With a draft open, use the arrows and Enter to allow.
 
 | Command | Purpose |
 | --- | --- |
 | `/login`, `/model` | Connect ChatGPT or select a model |
 | `/status`, `/usage` | Show session details or cumulative token usage |
 | `/exec COMMAND` | Run an agent action locally without calling a model |
-| `/history`, `/logs r1:5-12`, `/memory` | Inspect the result catalog, snapshot or pinned memory |
+| `/history`, `/history r1`, `/logs r1:5-12`, `/memory` | Inspect results, a full command, snapshot lines or pinned memory |
 | `/jobs`, `/stop j1` | View or stop a background process group |
-| `/save NAME`, `/sessions`, `/resume NAME` | Create a named snapshot and restore it from the same directory |
+| `/save NAME`, `/sessions`, `/resume NAME` | Create a named snapshot, browse sessions or restore one |
 | `/workflows`, `/workflows NAME` | List or inspect reusable command sequences |
 | `/new` or `/clear`, `/quit` or `/exit` | Reset the session or exit |
 
 ## Session metrics
 
 `/usage` shows session totals. `/metrics` shows exact counts, timing and the build revision. The footer abbreviates thousands and millions. Cache hit rate is cached input divided by total input across measured calls. Missing usage is marked as partial. Claude input includes separate cache reads and writes.
+
+The instructions and task come first, followed by pinned memory and a paged catalog. Expiring pins use a fixed expiration turn in model requests. The current turn and transient outputs come later. `shared_prefix_bytes` counts consecutive matching UTF-8 bytes of instructions and user context compared with the previous call to the same destination and model. The first call scores zero. Compare it with `instruction_bytes` plus `context_bytes`. These local measurements exclude provider framing. Only provider-reported `cached_tokens` count toward the cache hit rate.
 
 Each interactive or one-shot session creates an owner-only file in `~/.local/share/turncache/.metrics/*.jsonl`. A new or resumed session starts fresh. Logs stay local and persist until removed. They exclude prompts, command text, output, workspace paths and endpoint URLs.
 
@@ -71,6 +73,7 @@ Reply with a Bash command or a built-in in plain text. Each shell starts in the 
 
 | Action | Effect |
 | --- | --- |
+| `catalog r17` | Return the eight-entry page containing an older snapshot, without its output |
 | `quiet cargo test` | Save output and return metadata only |
 | `remember r1:5-8 --ttl 2` | Pin inclusive lines for the next two model calls. Omit TTL for session memory |
 | `note Check imports`, `forget m1` | Add or remove a memory entry |
@@ -92,6 +95,10 @@ END
 
 ## Batches and workflows
 
+The prompt carries up to 16 recent catalog entries. Older IDs still work with `catalog`, `recall`, `again` and shell variables. Failures outside the window from the current step appear in `archived_errors`. Use `/history` for the full list.
+
+When the same small text appears twice among 32 recent eligible outputs or recalls, Turncache keeps its latest source and text for up to three more model calls. The working set uses at most 4 KiB of serialized entries and evicts the oldest first. Quiet commands and diffs do not populate it automatically. Pinning a range excludes its source snapshot from automatic retention. This temporary set ends at the final answer or session restore. Use `remember` for durable choices.
+
 A batch runs one action per line in order, within one model turn. Each command has its own output. Nonzero exits allow subsequent steps to run. Use Bash `&&` within a step for conditional execution.
 
 ```sh
@@ -99,6 +106,15 @@ batch
 quiet git diff
 wc -l "$r1"
 git diff --check
+```
+
+Use `parallel` for 2–8 independent Bash, `quiet` or `js` lines. ASK mode requests every approval before starting the group. Processes share a directory and can read earlier snapshots. They cannot depend on other results in the group. Results get IDs in input order after the group finishes. Esc stops active processes and captures available output.
+
+```sh
+parallel
+git diff --stat
+git status --short
+quiet cargo check --locked
 ```
 
 To create or revise a workspace workflow, send its name and body together. Call it with `workflow review`. Use `rollback review 1` to append a copy of revision 1. Workflows cannot nest or contain multiline actions. They run only when invoked.
@@ -117,9 +133,11 @@ js console.log(['git status --short', 'git diff --stat'].map(sh).join('\n'))
 
 ## Storage and limits
 
-Temporary snapshots are cleaned up on normal exit. Forgetting a pin leaves its source available. Saves include command history, output, variables and conversation in plaintext under `~/.local/share/turncache`. Use a new name for each save and finish jobs first. Workflow revisions persist separately under the same root and are scoped by working directory.
+Interactive sessions automatically save to private `auto-*` directories under `~/.local/share/turncache`. Use Ctrl+P or `/sessions` and `/resume NAME`. Opening a chat immediately switches to its working directory for subsequent commands. Resuming starts a separate save on the next task. Received streaming answer text can be recovered as an incomplete message. Background processes do not resume. One-shot tasks do not autosave.
 
-Text and selected ranges are limited to 4 MiB. Use quiet mode for larger logs. Output goes to disk before size checks. Shell commands have no timeout. The model call limit defaults to 20 per task. Use `--full` for an output-retention comparison. Context bytes measure the user message, not provider charges.
+Autosaves persist until manually removed. Temporary snapshots are cleaned up on normal exit. Forgetting a pin leaves its source available. Saves include command history, output, variables and conversation in plaintext under `~/.local/share/turncache`. Use a new name for each manual save and finish jobs first. Workflow revisions persist separately under the same root and are scoped by working directory.
+
+Text and selected ranges are limited to 4 MiB. Use quiet mode for larger logs. The original bytes get a result ID before display processing. On a size, UTF-8 or diff error, inspect `display_error` and use a smaller range or a shell tool on `"$r1"`. Signals are recorded with their number and exit status 128 plus that number. Line ranges use a sparse offset index every 256 lines, rebuilt on restore. Shell commands have no timeout. The model call limit defaults to 20 per task. Use `--full` for an output-retention comparison. Context bytes measure the user message, not provider charges.
 
 ```sh
 cargo test --locked
