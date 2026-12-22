@@ -22,7 +22,7 @@ Try these in a Git working tree. Enter each line at the prompt.
 
 ## Subscriptions
 
-For ChatGPT, run `turncache login` and open the printed URL on this computer. Grant ChatGPT plan usage. Run `turncache models` to see the account’s available models. Start `turncache --provider chatgpt` and use `/model` followed by a listed model ID. Turncache sends streaming Responses requests directly to OpenAI. It uses its own OAuth registration and saves credentials in `~/.local/share/turncache/auth.json` with owner-only permissions. Commands running as you can read this file.
+Run `turncache login` to open ChatGPT in your browser. Grant plan access and launch `turncache`. The interactive terminal uses your saved ChatGPT login unless you specify a provider or endpoint. It selects the first visible model in your account catalog unless you set `--model` or `TURNCACHE_MODEL`. Use `/model` to switch, `turncache models` to list IDs, or `turncache login --no-browser` for a manual sign-in link. For one-shot ChatGPT tasks specify `--provider chatgpt`. Turncache sends streaming Responses requests directly to OpenAI. It uses its own OAuth registration and saves credentials in `~/.local/share/turncache/auth.json` with owner-only permissions. Commands running as you can read this file.
 
 For Claude, install Claude Code, run `claude auth login` with a subscription and start `turncache --provider claude`. Each turn starts Claude Code in print mode with tools disabled. The reply appears after completion.
 
@@ -30,7 +30,7 @@ Subscription modes ignore `TURNCACHE_API_KEY` and reject custom endpoints. Check
 
 ## HTTP servers
 
-Without a subscription flag, Turncache uses Responses at `http://127.0.0.1:11434/v1/responses`. Set the full URL with `/endpoint URL` or `--endpoint`. URLs ending in `/chat/completions` select Chat Completions. Set the model with `/model NAME`, `--model` or `TURNCACHE_MODEL`. Pass a task argument to print the final answer to stdout.
+Without a selected provider or saved interactive login, Turncache uses Responses at `http://127.0.0.1:11434/v1/responses`. Set the full URL with `/endpoint URL` or `--endpoint`. URLs ending in `/chat/completions` select Chat Completions. Set the model with `/model NAME`, `--model` or `TURNCACHE_MODEL`. Pass a task argument to print the final answer to stdout.
 
 ```sh
 turncache --model "$TURNCACHE_MODEL" 'Inspect the working tree and summarize the changes.'
@@ -42,16 +42,18 @@ Remote URLs require HTTPS. The configured remote endpoint receives the bearer to
 
 ## Terminal
 
-Enter submits. Alt+Enter inserts a newline. Up and Down recall input. Tab completes slash commands. Page Up and Page Down scroll. Ctrl+P lists sessions. Esc cancels an active request or foreground command. During a response, submit an instruction to steer the next model call.
+Type `/` to filter commands as you type. Up and Down select a match, Tab fills the input and Enter chooses it. Esc clears the input. Outside the menu, Up and Down recall history. Alt+Enter inserts a newline. Page Up and Page Down scroll. Ctrl+P lists sessions. Esc cancels an active request or foreground command. During a response, submit an instruction to steer the next model call.
 
 | Command | Purpose |
 | --- | --- |
+| `/login`, `/model` | Connect ChatGPT or select a model |
+| `/status`, `/usage` | Show session details or the latest model call metrics |
 | `/exec COMMAND` | Run an agent action locally without calling a model |
 | `/history`, `/logs r1:5-12`, `/memory` | Inspect the result catalog, snapshot or pinned memory |
 | `/jobs`, `/stop j1` | View or stop a background process group |
 | `/save NAME`, `/sessions`, `/resume NAME` | Create a named snapshot and restore it from the same directory |
 | `/workflows`, `/workflows NAME` | List or inspect reusable command sequences |
-| `/new`, `/quit` | Reset the session or exit |
+| `/new` or `/clear`, `/quit` or `/exit` | Reset the session or exit |
 
 ## Agent protocol
 
