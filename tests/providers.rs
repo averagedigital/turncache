@@ -88,8 +88,22 @@ fn login_ignores_wrong_state_and_stops_on_denial() {
     use std::net::TcpStream;
     use std::process::Stdio;
     let tmp = tempfile::tempdir().unwrap();
+    let launcher = tmp.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+printf '%s' "$1" > "$HOME/opened"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
         .arg("login")
+        .env("PATH", tmp.path())
         .env("HOME", tmp.path())
         .stderr(Stdio::piped())
         .spawn()
@@ -117,4 +131,8 @@ fn login_ignores_wrong_state_and_stops_on_denial() {
     assert!(!child.wait().unwrap().success());
     assert!(lines.any(|l| l.unwrap().contains("authorization denied")));
     assert!(!tmp.path().join(".local/share/turncache/auth.json").exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("opened")).unwrap(),
+        url.as_str()
+    );
 }

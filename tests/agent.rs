@@ -552,3 +552,32 @@ fn responses_sends_stateless_input_and_reads_message_after_reasoning() {
     assert_eq!(out.stdout, b"apple\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains("input_tokens=11 output_tokens=2"));
 }
+
+#[test]
+fn signed_in_launch_uses_chatgpt_unless_endpoint_is_explicit() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".local/share/turncache");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("auth.json"), "{}").unwrap();
+    let out = terminal(home.path(), "/status\n/exit\n", &["--model", "example"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("ChatGPT") && !text.contains("127.0.0.1") && !text.contains("Error"),
+        "{text}"
+    );
+    let out = terminal(
+        home.path(),
+        "/usage\n/exit\n",
+        &[
+            "--endpoint",
+            "http://localhost:9000/v1/responses",
+            "--model",
+            "local",
+        ],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("localhost:9000") && !text.contains("Error"),
+        "{text}"
+    );
+}
