@@ -103,10 +103,21 @@ impl Account {
     }
 }
 pub async fn access(client: &Client) -> Result<String> {
-    let dir = crate::saved::root()?;
-    let _lock = locked(&dir)?;
-    let mut a: Account =
-        serde_json::from_slice(&fs::read(dir.join("auth.json")).context("run turncache login")?)?;
+    access_in(client, &crate::saved::root()?).await
+}
+async fn access_in(client: &Client, dir: &Path) -> Result<String> {
+    // Account writes use atomic rename. Only refresh needs exclusive access.
+    let read = || -> Result<Account> {
+        Ok(serde_json::from_slice(
+            &fs::read(dir.join("auth.json")).context("run turncache login")?,
+        )?)
+    };
+    let current = read()?;
+    if current.expires > now()? + 300 {
+        return Ok(current.access);
+    }
+    let _lock = locked(dir)?;
+    let mut a = read()?;
     if a.expires <= now()? + 300 {
         let v: Value = client
             .post(TOKEN)
@@ -122,7 +133,7 @@ pub async fn access(client: &Client) -> Result<String> {
             .context("refresh failed, run turncache login")?
             .json()
             .await?;
-        a.update(&dir, &v, false)?;
+        a.update(dir, &v, false)?;
     }
     Ok(a.access)
 }
@@ -390,6 +401,24 @@ mod tests {
         let stored: Account = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         assert_eq!(stored.refresh, "next");
         assert_eq!(stored.access, "b");
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_readers_do_not_require_a_refresh_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let _writer = locked(dir.path()).unwrap();
+        let client = Client::new();
+        let mut a = Account {
+            access: "fresh".into(),
+            refresh: String::new(),
+            expires: now().unwrap() + 3600,
+            client_id: "client".into(),
+            subject: "user".into(),
+        };
+        save(dir.path(), "auth.json", &serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(access_in(&client, dir.path()).await.unwrap(), "fresh");
+        a.expires = 0;
+        save(dir.path(), "auth.json", &serde_json::to_vec(&a).unwrap()).unwrap();
+        assert!(access_in(&client, dir.path()).await.is_err());
     }
     #[test]
     fn catalog_exposes_listed_models_in_server_order() {
