@@ -20,7 +20,17 @@ Try these in a Git working tree. Enter each line at the prompt.
 /history
 ```
 
-Use a Chat Completions endpoint with plain text replies. The default is `http://127.0.0.1:11434/v1/chat/completions`. Set the model with `/model NAME`, `--model` or `TURNCACHE_MODEL`. Set the full URL with `/endpoint URL` or `--endpoint`. Interactive requests ask for streaming with usage. One-shot requests accept a task argument and print the final answer to stdout.
+## Subscriptions
+
+For ChatGPT, run `turncache login` and open the printed URL on this computer. Grant ChatGPT plan usage. Run `turncache models` to see the account’s available models. Start `turncache --provider chatgpt` and use `/model` followed by a listed model ID. Turncache sends streaming Responses requests directly to OpenAI. It uses its own OAuth registration and saves credentials in `~/.local/share/turncache/auth.json` with owner-only permissions. Commands running as you can read this file.
+
+For Claude, install Claude Code, run `claude auth login` with a subscription and start `turncache --provider claude`. Each turn starts Claude Code in print mode with tools disabled. The reply appears after completion.
+
+Subscription modes ignore `TURNCACHE_API_KEY` and reject custom endpoints. Check your plan’s spending settings. Providers may use additional credits when included usage runs out.
+
+## HTTP servers
+
+Without a subscription flag, Turncache uses Responses at `http://127.0.0.1:11434/v1/responses`. Set the full URL with `/endpoint URL` or `--endpoint`. URLs ending in `/chat/completions` select Chat Completions. Set the model with `/model NAME`, `--model` or `TURNCACHE_MODEL`. Pass a task argument to print the final answer to stdout.
 
 ```sh
 turncache --model "$TURNCACHE_MODEL" 'Inspect the working tree and summarize the changes.'
