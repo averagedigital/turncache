@@ -4,6 +4,13 @@ use reqwest::{Client, Url, redirect::Policy};
 mod commands;
 use commands::Action;
 mod api;
+mod auth;
+mod claude;
+#[derive(Clone, Copy, clap::ValueEnum, PartialEq)]
+enum Provider {
+    Chatgpt,
+    Claude,
+}
 mod runtime;
 mod saved;
 mod ui;
@@ -15,8 +22,11 @@ use ui::Ui;
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    /// Chat Completions endpoint. The task and command outputs go here.
-    #[arg(long, default_value = "http://127.0.0.1:11434/v1/chat/completions")]
+    /// Use a subscription. Run "turncache login" for ChatGPT or "claude auth login" for Claude.
+    #[arg(long, conflicts_with = "endpoint")]
+    provider: Option<Provider>,
+    /// Responses endpoint. Use a /chat/completions URL for legacy servers.
+    #[arg(long, default_value = "http://127.0.0.1:11434/v1/responses")]
     endpoint: Url,
     #[arg(long)]
     model: Option<String>,
@@ -28,6 +38,7 @@ struct Args {
     /// Allow model commands, file edits and workflow changes without approval. No sandbox.
     #[arg(long)]
     autonomous: bool,
+    /// Task to run, or login / models for ChatGPT subscriptions.
     task: Option<String>,
 }
 
@@ -70,8 +81,12 @@ async fn agent(args: &Args, client: &Client, rt: &mut Runtime, ui: &mut Ui) -> R
         total += prompt.len();
         let (content, usage) = api::request(client, args, &system, &prompt, ui).await?;
         ui.stream.clear();
-        let input = ui::usage(&usage["prompt_tokens"]);
-        let output = ui::usage(&usage["completion_tokens"]);
+        let input = ui::usage(usage.get("input_tokens").unwrap_or(&usage["prompt_tokens"]));
+        let output = ui::usage(
+            usage
+                .get("output_tokens")
+                .unwrap_or(&usage["completion_tokens"]),
+        );
         ui.meter = format!(
             "turn {turn}  ·  {input} in  {output} out  ·  {} B  ·  {} jobs",
             prompt.len(),
@@ -122,6 +137,7 @@ fn local(input: &str, rt: &mut Runtime, ui: &mut Ui, args: &mut Args) -> Result<
             ui.log(format!("Model  ·  {value}"));
         }
         "/endpoint" => {
+            ensure!(args.provider.is_none(), "subscription endpoint is fixed");
             if !value.is_empty() {
                 let url = value.parse()?;
                 api::validate(&url)?;
@@ -203,6 +219,20 @@ async fn main() -> Result<()> {
         .redirect(Policy::none())
         .timeout(Duration::from_secs(180))
         .build()?;
+    if args.task.as_deref() == Some("models") {
+        ensure!(
+            args.provider != Some(Provider::Claude),
+            "model listing requires ChatGPT"
+        );
+        return auth::models(&client).await;
+    }
+    if args.task.as_deref() == Some("login") {
+        ensure!(
+            args.provider != Some(Provider::Claude),
+            "run claude auth login"
+        );
+        return auth::login(&client).await;
+    }
     let mut rt = Runtime::new(
         args.task.as_deref().unwrap_or("Interactive session"),
         args.full,
@@ -213,7 +243,12 @@ async fn main() -> Result<()> {
     ui.log("◆ Session ready");
     ui.log(format!(
         "  │  {}  ·  {} turns per task",
-        args.endpoint, args.max_turns
+        match args.provider {
+            Some(Provider::Chatgpt) => "ChatGPT plan",
+            Some(Provider::Claude) => "Claude Code plan",
+            None => args.endpoint.as_str(),
+        },
+        args.max_turns
     ));
     ui.log("  ╰  /model NAME    /endpoint URL    /help\n");
     ui.log("  Try a local run");
