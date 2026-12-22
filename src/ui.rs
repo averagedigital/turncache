@@ -19,7 +19,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch model"),
     ("/status", "Show provider, model and session"),
     ("/login", "Sign in with ChatGPT"),
-    ("/usage", "Show latest token usage"),
+    ("/usage", "Show session token usage"),
+    ("/metrics", "Show detailed session metrics"),
     ("/new", "Start a new session"),
     ("/resume", "Resume a saved session"),
     ("/sessions", "List saved sessions"),
@@ -71,6 +72,38 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+fn message_rows(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for word in line.split_inclusive(char::is_whitespace) {
+            let n = word.trim_end().width();
+            if used > 0 && used + n > width {
+                rows.push(row.trim_end().to_owned());
+                row.clear();
+                used = 0;
+            }
+            if n > width {
+                let mut chunks = wrapped(word.trim_end(), width);
+                row = chunks.pop().unwrap_or_default();
+                rows.extend(chunks);
+                used = row.width();
+                if word.ends_with(char::is_whitespace) {
+                    row.push(' ');
+                    used += 1;
+                }
+            } else {
+                row.push_str(word);
+                used += word.width();
+            }
+        }
+        rows.push(row.trim_end().to_owned());
+    }
+    rows
+}
+
 fn style(line: &str) -> Line<'_> {
     if let Some((id, details)) = line.split_once("  ·  exit ") {
         let status = if details.starts_with("0 ") {
@@ -118,6 +151,7 @@ pub struct Ui {
     pub lines: Vec<String>,
     pub model: String,
     pub meter: String,
+    pub usage_line: Line<'static>,
     pub stream: String,
     pub pending: String,
     pub models: Vec<(String, String)>,
@@ -172,10 +206,47 @@ impl Ui {
         }
         self.dirty = true;
     }
+    pub fn set_usage(
+        &mut self,
+        calls: u64,
+        input: Option<u64>,
+        output: Option<u64>,
+        rate: Option<f64>,
+    ) {
+        fn compact(n: Option<u64>) -> String {
+            match n {
+                None => "—".into(),
+                Some(n) if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+                Some(n) if n >= 1000 => format!("{:.1}k", n as f64 / 1e3),
+                Some(n) => n.to_string(),
+            }
+        }
+        let count = format!("{calls} call{}", if calls == 1 { "" } else { "s" });
+        let mut spans = vec![
+            "↑ ".fg(RED),
+            compact(input).fg(WHITE),
+            " in   ".fg(FADE),
+            "↓ ".fg(RED),
+            compact(output).fg(WHITE),
+            " out   ".fg(FADE),
+            count.clone().fg(FADE),
+        ];
+        self.meter = format!(
+            "{count}  ·  {} in  ·  {} out",
+            input.map_or("—".into(), |n| n.to_string()),
+            output.map_or("—".into(), |n| n.to_string())
+        );
+        if let Some(rate) = rate {
+            let pct = format!("{:.0}% cache", rate * 100.);
+            spans.push(format!("   {pct}").fg(FADE));
+            self.meter.push_str(&format!("  ·  {pct}"));
+        }
+        self.usage_line = Line::from(spans);
+    }
     pub fn answer(&mut self, text: &str) {
         self.stream.clear();
         if self.interactive {
-            self.log(format!("◆ Turncache\n{text}\n"))
+            self.log(format!("• {text}\n"))
         } else {
             println!("{}", clean(text))
         }
@@ -274,15 +345,48 @@ impl Ui {
         let mut lines = Vec::new();
         let live = clean(&self.stream);
         let count = body.height as usize;
-        for s in self.lines.iter().chain(std::iter::once(&live)).rev() {
+        for (s, streaming) in self
+            .lines
+            .iter()
+            .map(|s| (s, false))
+            .chain(std::iter::once((&live, true)))
+            .rev()
+        {
             if lines.len() >= count + self.scroll {
                 break;
+            }
+            let user = s.starts_with("› ");
+            if user || s.starts_with("• ") || (streaming && !live.is_empty()) {
+                let text = s
+                    .strip_prefix("› ")
+                    .or_else(|| s.strip_prefix("• "))
+                    .unwrap_or(s);
+                let mut rows =
+                    message_rows(&text.replace('\t', "    "), w.saturating_sub(2).max(1));
+                if user {
+                    rows.insert(0, String::new());
+                    rows.push(String::new());
+                }
+                for (i, row) in rows.into_iter().enumerate().rev() {
+                    let prefix = match (user, i) {
+                        (true, 1) => "› ",
+                        (false, 0) => "• ",
+                        _ => "  ",
+                    };
+                    lines.push((format!("{prefix}{row}"), Some(user)));
+                }
+                continue;
             }
             for line in s.rsplit('\n') {
                 if lines.len() >= count + self.scroll {
                     break;
                 }
-                lines.extend(wrapped(&line.replace('\t', "    "), w).into_iter().rev());
+                lines.extend(
+                    wrapped(&line.replace('\t', "    "), w)
+                        .into_iter()
+                        .rev()
+                        .map(|row| (row, None)),
+                );
             }
         }
         let offset = self.scroll.min(lines.len().saturating_sub(count));
@@ -291,7 +395,23 @@ impl Ui {
             .skip(offset)
             .take(count)
             .rev()
-            .map(|s| style(s))
+            .map(|(s, role)| match role {
+                None => style(s),
+                Some(user) => {
+                    let split = s.chars().next().map_or(0, char::len_utf8);
+                    let mut row = Line::from(vec![
+                        s[..split].fg(if *user { RED } else { FADE }).bold(),
+                        s[split..].fg(WHITE),
+                    ]);
+                    if *user {
+                        row.spans
+                            .push(" ".repeat(w.saturating_sub(row.width())).into());
+                        row.bg(Color::Rgb(43, 41, 43))
+                    } else {
+                        row
+                    }
+                }
+            })
             .collect::<Vec<_>>();
         f.render_widget(
             Paragraph::new(visible)
@@ -306,10 +426,12 @@ impl Ui {
             ("READY", WHITE)
         };
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                format!("  ● {label}   ").bold().fg(tint),
-                self.meter.as_str().fg(FADE),
-            ])),
+            Paragraph::new(Line::from(
+                vec![format!("  ● {label}   ").bold().fg(tint)]
+                    .into_iter()
+                    .chain(self.usage_line.spans.iter().cloned())
+                    .collect::<Vec<_>>(),
+            )),
             bar,
         );
         if size > 0 {
@@ -676,5 +798,44 @@ fn model_picker_prefers_exact_id_and_supports_arrow_selection() {
     assert_eq!(
         ui.key(key(K::Enter)).unwrap().as_deref(),
         Some("/model alpha")
+    );
+}
+
+#[test]
+fn compact_session_meter_omits_empty_jobs_and_unknown_cache() {
+    let mut ui = Ui::default();
+    ui.set_usage(2, Some(12500), Some(95), None);
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(72, 12)).unwrap();
+    term.draw(|f| ui.render(f)).unwrap();
+    let s = format!("{:?}", term.backend().buffer());
+    let s = s.lines().find(|line| line.contains("READY")).unwrap();
+    assert!(
+        s.contains("12.5k")
+            && s.contains("95")
+            && s.contains("2 calls")
+            && !s.contains("0 jobs")
+            && !s.contains("cache"),
+        "{s}"
+    );
+}
+
+#[test]
+fn conversation_uses_distinct_rows_and_whole_words() {
+    let mut ui = Ui::default();
+    ui.interactive = true;
+    ui.log("› вопрос");
+    ui.answer("привет работа");
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(16, 18)).unwrap();
+    term.draw(|f| ui.render(f)).unwrap();
+    let buffer = term.backend().buffer();
+    let row = (0..18).find(|&y| buffer[(2, y)].symbol() == "›").unwrap();
+    assert_eq!(buffer[(13, row)].bg, Color::Rgb(43, 41, 43));
+    let s = format!("{:?}", term.backend().buffer());
+    assert!(
+        s.contains("вопрос")
+            && s.contains("• привет")
+            && s.contains("работа")
+            && !s.contains("Turncache"),
+        "{s}"
     );
 }
