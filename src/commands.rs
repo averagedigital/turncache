@@ -10,6 +10,16 @@ pub enum Source {
     File(String),
 }
 
+impl Source {
+    pub fn display(&self) -> String {
+        match self {
+            Self::File(path) => format!("read {path}"),
+            Self::Js(code) => format!("js {code}"),
+            Self::Bash(cmd) => cmd.clone(),
+        }
+    }
+}
+
 pub enum Action {
     Execute(Source, Display, bool),
     Replay(Source, Display),
@@ -17,6 +27,8 @@ pub enum Action {
     Wait(String),
     Replace(String, String),
     Batch(String),
+    Parallel(String),
+    Catalog(String),
     Workflow(String),
     Improve(String, String, bool),
     Memory,
@@ -105,6 +117,11 @@ pub fn parse(input: &str, history: &[Source]) -> Result<(Action, Value)> {
             "forget" => {
                 ensure!(!args.is_empty(), "expected memory ID");
                 forget.extend(args.split_whitespace());
+            }
+            "parallel" => break Action::Parallel(rest[verb.len()..].trim_start().to_owned()),
+            "catalog" => {
+                ensure!(tail.is_empty(), "expected catalog rN");
+                break Action::Catalog(args.into());
             }
             "batch" => break Action::Batch(rest[verb.len()..].trim_start().to_owned()),
             "workflow" => break Action::Workflow(rest[verb.len()..].trim().to_owned()),
@@ -202,4 +219,24 @@ pub fn parse(input: &str, history: &[Source]) -> Result<(Action, Value)> {
         changes["forget"] = json!(forget);
     }
     Ok((action, changes))
+}
+
+pub fn answer_text(text: &str) -> Option<&str> {
+    let s = text.trim_start();
+    if let Some(body) = s
+        .strip_prefix("answer")
+        .and_then(|s| s.strip_prefix(char::is_whitespace))
+    {
+        return Some(body.trim_start());
+    }
+    if matches!(s.split_whitespace().next(), Some("replace" | "js" | "run")) {
+        return None;
+    }
+    s.match_indices('\n').find_map(|(i, _)| {
+        s[i + 1..]
+            .trim_start()
+            .strip_prefix("answer")?
+            .strip_prefix(char::is_whitespace)
+            .map(str::trim_start)
+    })
 }

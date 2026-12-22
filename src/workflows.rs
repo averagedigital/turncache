@@ -31,7 +31,7 @@ pub fn steps(script: &str) -> Result<Vec<&str>> {
         ensure!(
             !matches!(
                 verb,
-                "batch" | "workflow" | "improve" | "rollback" | "answer" | "replace"
+                "batch" | "parallel" | "workflow" | "improve" | "rollback" | "answer" | "replace"
             ),
             "nested workflows and multiline steps are not allowed"
         );
