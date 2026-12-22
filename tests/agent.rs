@@ -365,3 +365,140 @@ fn edit_success_is_visible_for_one_turn() {
     assert_eq!(state(&p[2])["outputs"][0]["path"], "demo.txt");
     assert_eq!(state(&p[3])["outputs"], json!([]));
 }
+
+fn terminal(home: &std::path::Path, script: &str, flags: &[&str]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .current_dir(home)
+        .env("HOME", home)
+        .args(flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn local_operations_preserve_ttl_and_await_prints_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = terminal(
+        dir.path(),
+        "/exec quiet echo pears\ny\n/exec remember r1 --ttl 1\n/exec let sample=orange\n/memory\n/exec bg echo blue\ny\n/exec await j1\n/quit\n",
+        &[],
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("\"remaining\": 1") && s.lines().any(|l| l == "blue"),
+        "{s}"
+    );
+}
+
+#[test]
+fn batch_uses_earlier_outputs_in_same_model_turn() {
+    let (out, p) = run(
+        vec![
+            "batch\nquiet printf 'pear'\ncat \"$r1\"\necho apple",
+            "answer done",
+        ],
+        "y\ny\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let s = state(&p[1]);
+    assert_eq!(s["catalog"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        s["outputs"],
+        json!([{"source":"r2","text":"pear"},{"source":"r3","text":"apple\n"}])
+    );
+}
+
+#[test]
+fn autonomous_workflows_are_versioned_and_scoped() {
+    let a = tempfile::tempdir().unwrap();
+    let out = terminal(
+        a.path(),
+        "/exec improve check echo red\n/exec improve check echo green\n/exec workflow check\n/exec rollback check 1\n/quit\n",
+        &["--autonomous"],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.lines().any(|l| l == "green") && !text.contains("[y/N]"),
+        "{text}"
+    );
+    let out = terminal(a.path(), "/exec workflow check\ny\n/quit\n", &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[y/N]") && text.lines().any(|l| l == "red"),
+        "{text}"
+    );
+    let out = terminal(
+        a.path(),
+        "/exec improve ../bad echo hello\n/exec improve loop workflow loop\n/quit\n",
+        &["--autonomous"],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("Error").count(), 2, "{text}");
+}
+
+#[test]
+fn batch_continues_after_failure_and_preserves_exit_codes() {
+    let (out, p) = run(vec!["batch\nexit 3\necho next", "answer done"], "y\ny\n");
+    assert!(out.status.success());
+    assert_eq!(state(&p[1])["catalog"][0]["exit"], 3);
+    assert_eq!(state(&p[1])["catalog"][1]["exit"], 0);
+}
+
+#[test]
+fn javascript_batches_share_one_process_and_handle_quotes() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = terminal(
+        dir.path(),
+        "/exec js console.log(['printf a','printf b'].map(sh).join('-'))\n/quit\n",
+        &["--autonomous"],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|s| s == "a-b"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn command_catalog_shows_javascript_source() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = terminal(
+        dir.path(),
+        "/exec js console.log(7)\n/history\n/quit\n",
+        &["--autonomous"],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("js console.log(7)"), "{text}");
+}
+
+#[test]
+fn interactive_workflow_prints_visible_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = terminal(
+        dir.path(),
+        "/exec improve check echo red\n/exec workflow check\n/quit\n",
+        &["--autonomous"],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line == "red")
+    );
+}
