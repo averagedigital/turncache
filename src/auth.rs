@@ -154,14 +154,19 @@ fn callback(url: &Url, state: &str, id: &str) -> Result<(String, String)> {
             .to_string(),
     ))
 }
-fn wait(listener: TcpListener, state: &str, id: &str) -> Result<(String, String)> {
+fn wait(
+    listener: TcpListener,
+    state: &str,
+    id: &str,
+    ui: &mut crate::ui::Ui,
+) -> Result<(String, String)> {
     listener.set_nonblocking(true)?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(300) {
         let (mut socket, _) = match listener.accept() {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+                ui.wait_for_login()?;
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -198,7 +203,7 @@ fn wait(listener: TcpListener, state: &str, id: &str) -> Result<(String, String)
     }
     bail!("login timed out")
 }
-pub async fn login(client: &Client) -> Result<()> {
+pub async fn login(client: &Client, ui: &mut crate::ui::Ui, browser: bool) -> Result<()> {
     let dir = crate::saved::root()?;
     let _lock = locked(&dir)?;
     let path = dir.join("auth.json");
@@ -234,8 +239,25 @@ pub async fn login(client: &Client) -> Result<()> {
         url.query_pairs_mut()
             .append_pair("agent_name_hint", "Turncache");
     }
-    eprintln!("Continue with ChatGPT in your browser. Open this URL on this computer:\n{url}");
-    let (issued, code) = wait(listener, &state, id)?;
+    if !ui.is_terminal() {
+        eprintln!("Continue with ChatGPT in your browser:\n{url}");
+    }
+    if browser {
+        let launcher = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let status = std::process::Command::new(launcher)
+            .arg(url.as_str())
+            .status()
+            .context("could not launch browser, use turncache login --no-browser")?;
+        ensure!(
+            status.success(),
+            "browser launcher failed, use turncache login --no-browser"
+        );
+    }
+    let (issued, code) = wait(listener, &state, id, ui)?;
     let v: Value = client
         .post(TOKEN)
         .form(&[
@@ -281,7 +303,7 @@ pub async fn login(client: &Client) -> Result<()> {
         expires: 0,
     }
     .update(&dir, &v, true)?;
-    eprintln!("Connected. Run turncache models to list available models.");
+    ui.log("Connected to ChatGPT");
     Ok(())
 }
 
@@ -300,7 +322,7 @@ fn catalog(v: &Value) -> Result<Vec<String>> {
         })
         .collect()
 }
-pub async fn models(client: &Client) -> Result<()> {
+pub async fn models(client: &Client) -> Result<Vec<String>> {
     let v: Value = client
         .get("https://api.openai.com/v1/models")
         .bearer_auth(access(client).await?)
@@ -309,10 +331,7 @@ pub async fn models(client: &Client) -> Result<()> {
         .error_for_status()?
         .json()
         .await?;
-    for m in catalog(&v)? {
-        println!("{m}");
-    }
-    Ok(())
+    catalog(&v)
 }
 
 #[cfg(test)]

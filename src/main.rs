@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use reqwest::{Client, Url, redirect::Policy};
 mod commands;
 use commands::Action;
@@ -38,6 +38,9 @@ struct Args {
     /// Allow model commands, file edits and workflow changes without approval. No sandbox.
     #[arg(long)]
     autonomous: bool,
+    /// Print the login link without launching the system browser.
+    #[arg(long)]
+    no_browser: bool,
     /// Task to run, or login / models for ChatGPT subscriptions.
     task: Option<String>,
 }
@@ -112,10 +115,66 @@ async fn agent(args: &Args, client: &Client, rt: &mut Runtime, ui: &mut Ui) -> R
     bail!("model turn limit reached")
 }
 
-fn local(input: &str, rt: &mut Runtime, ui: &mut Ui, args: &mut Args) -> Result<()> {
+impl Args {
+    fn destination(&self) -> &str {
+        match self.provider {
+            Some(Provider::Chatgpt) => "ChatGPT",
+            Some(Provider::Claude) => "Claude Code",
+            None => self.endpoint.as_str(),
+        }
+    }
+}
+async fn load_models(client: &Client, args: &mut Args, ui: &mut Ui) -> Result<()> {
+    let list = auth::models(client).await?;
+    ui.models = list
+        .iter()
+        .filter_map(|line| line.split_once("  "))
+        .map(|(id, name)| (id.to_owned(), name.to_owned()))
+        .collect();
+    let first = ui
+        .models
+        .first()
+        .context("no models available on this ChatGPT plan")?;
+    if args.model.is_none() {
+        args.model = Some(first.0.clone());
+        ui.model = first.0.clone();
+    }
+    Ok(())
+}
+async fn local(
+    client: &Client,
+    input: &str,
+    rt: &mut Runtime,
+    ui: &mut Ui,
+    args: &mut Args,
+) -> Result<()> {
     let (verb, value) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let value = value.trim();
     match verb {
+        "/login" => {
+            ui.log("Continue with ChatGPT in your browser · Esc cancels");
+            ui.redraw()?;
+            auth::login(client, ui, true).await?;
+            args.provider = Some(Provider::Chatgpt);
+            ui.subscription = true;
+            args.model = None;
+            ui.models.clear();
+            ui.model = "ChatGPT".into();
+            load_models(client, args, ui).await?;
+            ui.log(format!("ChatGPT  ·  {}", ui.model));
+        }
+        "/status" => ui.log(format!(
+            "{}  ·  {}  ·  {} results  ·  {} jobs",
+            args.destination(),
+            ui.model,
+            rt.session.records().len(),
+            rt.session.jobs.len()
+        )),
+        "/usage" => ui.log(if ui.meter.is_empty() {
+            "No model calls yet".into()
+        } else {
+            ui.meter.clone()
+        }),
         "/workflows" => {
             if value.is_empty() {
                 ui.log(format!("Workflows  ·  {}", rt.workflows.catalog()))
@@ -124,14 +183,37 @@ fn local(input: &str, rt: &mut Runtime, ui: &mut Ui, args: &mut Args) -> Result<
             }
         }
         "/help" => {
-            ui.log(ui::COMMANDS);
+            for (cmd, desc) in ui::COMMANDS {
+                if !ui.subscription || *cmd != "/endpoint" {
+                    ui.log(format!("{cmd:14} {desc}"));
+                }
+            }
             ui.log("Run     /exec COMMAND   /exec quiet CMD   /exec bg CMD");
             ui.log("Inspect /logs r1:1-20   /history   /memory   /jobs   /stop j1");
             ui.log("Reuse   /exec again r1   /exec delta r1   /workflows NAME");
-            ui.log("Session /save NAME   /resume NAME   /model NAME   /endpoint URL");
+            ui.log("Session /save NAME   /resume NAME   /model NAME");
         }
         "/model" => {
-            ensure!(!value.is_empty(), "set /model NAME");
+            if value.is_empty() {
+                if args.provider == Some(Provider::Chatgpt) && ui.models.is_empty() {
+                    load_models(client, args, ui).await?;
+                }
+                if ui.is_terminal() {
+                    ui.pick_model();
+                } else {
+                    ui.log(format!("Model  ·  {}", ui.model));
+                    for (id, name) in ui.models.clone() {
+                        ui.log(format!("{id}  {name}"));
+                    }
+                }
+                return Ok(());
+            }
+            if !ui.models.is_empty() {
+                ensure!(
+                    ui.models.iter().any(|(id, _)| id == value),
+                    "unknown model, use /model to select an ID"
+                );
+            }
             args.model = Some(value.into());
             ui.model = value.into();
             ui.log(format!("Model  ·  {value}"));
@@ -165,7 +247,7 @@ fn local(input: &str, rt: &mut Runtime, ui: &mut Ui, args: &mut Args) -> Result<
             ui.log(format!("Saved  ·  {value}"));
         }
         "/sessions" => ui.log(saved::list()?),
-        "/new" | "/resume" => {
+        "/new" | "/clear" | "/resume" => {
             ensure!(
                 rt.session.jobs.is_empty(),
                 "wait for jobs or stop them first"
@@ -173,7 +255,7 @@ fn local(input: &str, rt: &mut Runtime, ui: &mut Ui, args: &mut Args) -> Result<
             if !rt.history.is_empty() || !rt.session.memory().is_empty() {
                 ui.approve("Close this session and discard unsaved data?")?;
             }
-            if verb == "/new" {
+            if verb != "/resume" {
                 *rt = Runtime::new("Interactive session", args.full)?;
                 ui.lines.clear();
             } else {
@@ -202,15 +284,35 @@ fn local(input: &str, rt: &mut Runtime, ui: &mut Ui, args: &mut Args) -> Result<
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let mut args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
+    ensure!(
+        !args.no_browser || args.task.as_deref() == Some("login"),
+        "--no-browser requires login"
+    );
+    if args.task.is_none()
+        && args.provider.is_none()
+        && matches.value_source("endpoint") == Some(ValueSource::DefaultValue)
+        && saved::root()?.join("auth.json").try_exists()?
+    {
+        args.provider = Some(Provider::Chatgpt);
+    }
     api::validate(&args.endpoint)?;
     if args.model.is_none() {
         args.model = std::env::var("TURNCACHE_MODEL").ok();
     }
     let mut ui = Ui::new(
         args.task.is_none(),
-        args.model.clone().unwrap_or_else(|| "/model NAME".into()),
+        args.model.clone().unwrap_or_else(|| {
+            match args.provider {
+                Some(Provider::Claude) => "Claude default",
+                Some(Provider::Chatgpt) => "ChatGPT",
+                None => "Local",
+            }
+            .into()
+        }),
     )?;
+    ui.subscription = args.provider.is_some();
     ui.autonomous = args.autonomous;
     if ui.autonomous {
         ui.log("AUTO  ·  Commands run without approval or sandboxing");
@@ -224,35 +326,49 @@ async fn main() -> Result<()> {
             args.provider != Some(Provider::Claude),
             "model listing requires ChatGPT"
         );
-        return auth::models(&client).await;
+        for model in auth::models(&client).await? {
+            println!("{model}");
+        }
+        return Ok(());
     }
     if args.task.as_deref() == Some("login") {
         ensure!(
             args.provider != Some(Provider::Claude),
             "run claude auth login"
         );
-        return auth::login(&client).await;
+        return auth::login(&client, &mut ui, !args.no_browser).await;
     }
     let mut rt = Runtime::new(
         args.task.as_deref().unwrap_or("Interactive session"),
         args.full,
     )?;
+    if args.provider == Some(Provider::Chatgpt) && args.model.is_none() {
+        if ui.is_terminal() {
+            ui.busy = true;
+            ui.redraw()?;
+            ui.busy = false;
+        }
+        if let Err(e) = load_models(&client, &mut args, &mut ui).await {
+            if !ui.interactive {
+                return Err(e);
+            }
+            ui.log(format!("Error  ·  {e:#}  ·  /login or /model"));
+        }
+    }
     if !ui.interactive {
         return agent(&args, &client, &mut rt, &mut ui).await;
     }
     ui.log("◆ Session ready");
     ui.log(format!(
         "  │  {}  ·  {} turns per task",
-        match args.provider {
-            Some(Provider::Chatgpt) => "ChatGPT plan",
-            Some(Provider::Claude) => "Claude Code plan",
-            None => args.endpoint.as_str(),
-        },
+        args.destination(),
         args.max_turns
     ));
-    ui.log("  ╰  /model NAME    /endpoint URL    /help\n");
-    ui.log("  Try a local run");
-    ui.log("  `/exec quiet git status`    →    `/logs r1`\n");
+    ui.log(if ui.subscription {
+        "  ╰  /model    /status    /help\n"
+    } else {
+        "  ╰  /login for ChatGPT    /model    /help\n"
+    });
     loop {
         rt.poll(&mut ui)?;
         let wait = if rt.session.jobs.is_empty() {
@@ -264,7 +380,7 @@ async fn main() -> Result<()> {
             continue;
         };
         let input = input.trim();
-        if input == "/quit" {
+        if matches!(input, "/quit" | "/exit") {
             break;
         }
         if input.is_empty() {
@@ -272,7 +388,7 @@ async fn main() -> Result<()> {
         }
         ui.busy = true;
         let result = if input.starts_with('/') {
-            local(input, &mut rt, &mut ui, &mut args)
+            local(&client, input, &mut rt, &mut ui, &mut args).await
         } else {
             ui.log(format!("› {input}"));
             rt.session.follow_up(input);
