@@ -34,6 +34,7 @@ impl Drop for Job {
 }
 
 pub struct Runtime {
+    pub metrics: crate::metrics::Metrics,
     pub workflows: crate::workflows::Workflows,
     active: BTreeMap<String, Job>,
     pub session: Session,
@@ -52,10 +53,14 @@ impl Runtime {
             .unwrap_or(0);
     }
     pub fn new(task: &str, full: bool) -> Result<Self> {
+        Self::with_session(Session::new(task, full)?, false)
+    }
+    pub fn with_session(session: Session, resumed: bool) -> Result<Self> {
         Ok(Self {
             active: BTreeMap::new(),
             workflows: crate::workflows::Workflows::load()?,
-            session: Session::new(task, full)?,
+            metrics: crate::metrics::Metrics::start(session.full(), resumed)?,
+            session,
             history: vec![],
             next: 0,
         })
@@ -146,8 +151,14 @@ impl Runtime {
             ui.log(info);
         }
         if let Some(r) = recall {
+            self.metrics.recall();
             ui.log(format!("recall={r}"));
         }
+        let replay = matches!(action, Action::Replay(..));
+        let action = match action {
+            Action::Replay(src, mode) => Action::Execute(src, mode, false),
+            other => other,
+        };
         match action {
             Action::Execute(source @ (Source::Bash(_) | Source::Js(_)), mode, bg) => {
                 let (cmd, mut command, js) = match source {
@@ -183,6 +194,10 @@ impl Runtime {
                     .stderr(file.as_file().try_clone()?)
                     .process_group(0)
                     .spawn()?;
+                self.metrics.command();
+                if replay {
+                    self.metrics.replay();
+                }
                 let mut job = Job {
                     child,
                     file: Some(file),
@@ -242,6 +257,9 @@ impl Runtime {
                     None,
                 )?;
                 self.result(n, Source::File(name), ui);
+                if replay {
+                    self.metrics.replay();
+                }
             }
             Action::Replace(reference, replacement) => {
                 self.replace(&reference, &replacement, ui)?
@@ -256,12 +274,15 @@ impl Runtime {
                     "Save workspace workflow {name:?} (rollback={rollback}) {body:?}"
                 ))?;
                 let version = self.workflows.update(&name, &body, rollback)?;
+                if model_call && !rollback {
+                    self.metrics.workflow_update();
+                }
                 ui.log(format!("workflow {name}  ·  revision {version}"));
                 self.session
                     .event(json!({"workflow":name,"version":version}));
             }
             Action::Memory => {}
-            Action::Answer(_) => bail!("unexpected answer"),
+            Action::Answer(_) | Action::Replay(..) => bail!("unexpected action"),
         }
         Ok(())
     }

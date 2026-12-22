@@ -12,6 +12,7 @@ pub fn request(
     system: &str,
     prompt: &str,
     ui: &mut Ui,
+    started: &mut Option<Instant>,
 ) -> Result<(String, Value)> {
     let dir = tempfile::tempdir()?;
     let command = || {
@@ -76,6 +77,7 @@ pub fn request(
         .stderr(Stdio::null())
         .spawn()?;
     let start = Instant::now();
+    *started = Some(start);
     loop {
         if let Some(status) = child.try_wait()? {
             ensure!(
@@ -98,11 +100,18 @@ pub fn request(
         v["type"] == "result" && v["is_error"] == false,
         "Claude returned an error"
     );
+    let mut usage = v["usage"].clone();
+    if let Some(models) = v["modelUsage"].as_object()
+        && models.len() == 1
+        && usage.is_object()
+    {
+        usage["reported_model"] = serde_json::to_value(models.keys().next())?;
+    }
     Ok((
         v["result"]
             .as_str()
             .context("missing Claude response")?
             .to_owned(),
-        v["usage"].clone(),
+        usage,
     ))
 }

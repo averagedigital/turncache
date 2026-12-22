@@ -134,10 +134,11 @@ pub async fn request(
     system: &str,
     prompt: &str,
     ui: &mut Ui,
+    started: &mut Option<std::time::Instant>,
 ) -> Result<(String, Value)> {
     use crate::Provider;
     if args.provider == Some(Provider::Claude) {
-        return crate::claude::request(args.model.as_deref(), system, prompt, ui);
+        return crate::claude::request(args.model.as_deref(), system, prompt, ui, started);
     }
     let plan = args.provider == Some(Provider::Chatgpt);
     let local = validate(&args.endpoint)?;
@@ -177,6 +178,7 @@ pub async fn request(
     let mut last = 0;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
     let work = async {
+        *started = Some(std::time::Instant::now());
         let mut response = req.send().await?;
         if plan && let Err(e) = response.error_for_status_ref() {
             if let Ok(v) = response.json::<Value>().await {

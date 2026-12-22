@@ -60,12 +60,12 @@ pub fn resume(name: &str, ui: &mut Ui) -> Result<Runtime> {
         cwd == std::env::current_dir()?,
         "resume from the original directory"
     );
-    let mut rt = Runtime::new("resume", false)?;
-    rt.session = Session::restore(&dir)?;
+    let session = Session::restore(&dir)?;
     ensure!(
-        history.len() == rt.session.records().len(),
+        history.len() == session.records().len(),
         "inconsistent session"
     );
+    let mut rt = Runtime::with_session(session, true)?;
     rt.history = history;
     rt.restore_job_counter();
     ui.lines = lines;

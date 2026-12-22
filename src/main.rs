@@ -11,6 +11,7 @@ enum Provider {
     Chatgpt,
     Claude,
 }
+mod metrics;
 mod runtime;
 mod saved;
 mod ui;
@@ -82,18 +83,24 @@ async fn agent(args: &Args, client: &Client, rt: &mut Runtime, ui: &mut Ui) -> R
         let system = format!("{SYSTEM}\n{policy}\nWorkflows: {}", rt.workflows.catalog());
         let prompt = rt.session.prompt()?;
         total += prompt.len();
-        let (content, usage) = api::request(client, args, &system, &prompt, ui).await?;
+        let mut started = None;
+        let reply = api::request(client, args, &system, &prompt, ui, &mut started).await;
+        if let Some(started) = started {
+            rt.metrics.call(
+                args,
+                reply.as_ref().ok().map(|(_, usage)| usage),
+                prompt.len(),
+                started.elapsed().as_millis(),
+            )?;
+            rt.metrics.display(ui);
+        }
+        let (content, usage) = reply?;
         ui.stream.clear();
         let input = ui::usage(usage.get("input_tokens").unwrap_or(&usage["prompt_tokens"]));
         let output = ui::usage(
             usage
                 .get("output_tokens")
                 .unwrap_or(&usage["completion_tokens"]),
-        );
-        ui.meter = format!(
-            "turn {turn}  ·  {input} in  {output} out  ·  {} B  ·  {} jobs",
-            prompt.len(),
-            rt.session.jobs.len()
         );
         if !ui.interactive {
             eprintln!(
@@ -170,6 +177,7 @@ async fn local(
             rt.session.records().len(),
             rt.session.jobs.len()
         )),
+        "/metrics" => ui.log(serde_json::to_string_pretty(&rt.metrics.summary()?)?),
         "/usage" => ui.log(if ui.meter.is_empty() {
             "No model calls yet".into()
         } else {
@@ -255,12 +263,18 @@ async fn local(
             if !rt.history.is_empty() || !rt.session.memory().is_empty() {
                 ui.approve("Close this session and discard unsaved data?")?;
             }
-            if verb != "/resume" {
-                *rt = Runtime::new("Interactive session", args.full)?;
-                ui.lines.clear();
+            let next = if verb == "/resume" {
+                saved::resume(value, ui)?
             } else {
-                *rt = saved::resume(value, ui)?;
+                Runtime::new("Interactive session", args.full)?
+            };
+            rt.metrics
+                .end(if verb == "/resume" { "resume" } else { "new" })?;
+            *rt = next;
+            if verb != "/resume" {
+                ui.lines.clear();
             }
+            ui.usage_line = Default::default();
             ui.meter.clear();
             ui.log(format!("Session  ·  {value}"));
         }
@@ -356,7 +370,10 @@ async fn main() -> Result<()> {
         }
     }
     if !ui.interactive {
-        return agent(&args, &client, &mut rt, &mut ui).await;
+        let result = agent(&args, &client, &mut rt, &mut ui).await;
+        rt.metrics
+            .end(if result.is_ok() { "answer" } else { "error" })?;
+        return result;
     }
     ui.log("◆ Session ready");
     ui.log(format!(
@@ -401,5 +418,5 @@ async fn main() -> Result<()> {
         }
         ui.redraw()?;
     }
-    Ok(())
+    rt.metrics.end("quit")
 }

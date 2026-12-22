@@ -12,6 +12,7 @@ pub enum Source {
 
 pub enum Action {
     Execute(Source, Display, bool),
+    Replay(Source, Display),
     Set(String, String),
     Wait(String),
     Replace(String, String),
@@ -38,7 +39,7 @@ fn again(args: &str, history: &[Source]) -> Result<Action> {
         } else {
             Display::Delta(number)
         };
-        return Ok(Action::Execute(command.clone(), mode, false));
+        return Ok(Action::Replay(command.clone(), mode));
     }
     let (command, js) = match command {
         Source::Bash(text) => (text, false),
@@ -63,14 +64,13 @@ fn again(args: &str, history: &[Source]) -> Result<Action> {
         "replacement must match exactly once"
     );
     let edited = command.replacen(old, new, 1);
-    Ok(Action::Execute(
+    Ok(Action::Replay(
         if js {
             Source::Js(edited)
         } else {
             Source::Bash(edited)
         },
         Display::Text,
-        false,
     ))
 }
 
