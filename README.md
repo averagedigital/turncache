@@ -47,13 +47,23 @@ Type `/` to filter commands as you type. Up and Down select a match, Tab fills t
 | Command | Purpose |
 | --- | --- |
 | `/login`, `/model` | Connect ChatGPT or select a model |
-| `/status`, `/usage` | Show session details or the latest model call metrics |
+| `/status`, `/usage` | Show session details or cumulative token usage |
 | `/exec COMMAND` | Run an agent action locally without calling a model |
 | `/history`, `/logs r1:5-12`, `/memory` | Inspect the result catalog, snapshot or pinned memory |
 | `/jobs`, `/stop j1` | View or stop a background process group |
 | `/save NAME`, `/sessions`, `/resume NAME` | Create a named snapshot and restore it from the same directory |
 | `/workflows`, `/workflows NAME` | List or inspect reusable command sequences |
 | `/new` or `/clear`, `/quit` or `/exit` | Reset the session or exit |
+
+## Session metrics
+
+`/usage` shows session totals. `/metrics` shows exact counts, timing and the build revision. The footer abbreviates thousands and millions. Cache hit rate is cached input divided by total input across measured calls. Missing usage is marked as partial. Claude input includes separate cache reads and writes.
+
+Each interactive or one-shot session creates an owner-only file in `~/.local/share/turncache/.metrics/*.jsonl`. A new or resumed session starts fresh. Logs stay local and persist until removed. They exclude prompts, command text, output, workspace paths and endpoint URLs.
+
+- `start` records Unix time in milliseconds, package version, Git revision at build time, retention mode and resume status. Modified source builds use `-dirty`. Builds without Git metadata use `unversioned`.
+- `call` records the provider, model ID when available, autonomous mode, elapsed milliseconds, user context bytes, success and token counts. A call is an HTTP inference attempt or a Claude print invocation.
+- `end` records elapsed session time including idle time, model time, failed calls, missing usage, shell and JS launches, replays, explicit recalls and model-issued workflow updates. A forced exit can leave a log without this record.
 
 ## Agent protocol
 
