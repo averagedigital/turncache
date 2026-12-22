@@ -152,3 +152,124 @@ fn invalid_command_edits_never_reach_shell() {
         );
     }
 }
+
+fn state(p: &str) -> Value {
+    serde_json::from_str(p).unwrap()
+}
+
+#[test]
+fn quiet_large_output_is_a_session_file() {
+    let (out, p) = run(
+        vec![
+            "quiet yes hello | head -n 900000; exit 7",
+            "tail -1 \"$r1\"; echo \"$r1\"",
+            "recall r1:2-2",
+            "answer done",
+        ],
+        "y\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let s = state(&p[1]);
+    let r = &s["catalog"][0];
+    assert_eq!(r["lines"], 900000);
+    assert_eq!(r["bytes"], 5400000);
+    assert_eq!(r["exit"], 7);
+    assert!(r["ms"].is_number() && s["outputs"] == json!([]));
+    let s = state(&p[2]);
+    let text = s["outputs"][0]["text"].as_str().unwrap();
+    let file = text.strip_prefix("hello\n").unwrap().trim();
+    assert!(file.ends_with("/r1") && !std::path::Path::new(file).exists());
+    assert_eq!(state(&p[3])["outputs"][0]["text"], "hello\n");
+}
+
+#[test]
+fn variables_are_literal_and_delta_keeps_the_complete_result() {
+    let (out, p) = run(
+        vec![
+            "let target=demo.txt",
+            "cat \"$target\"",
+            "printf 'alpha\\nnew\\ngamma\\n' > demo.txt",
+            "again r1 --delta",
+            "cat \"$r3\"",
+            "let value=$(echo executed)",
+            "echo \"$value\"",
+            "answer ok",
+        ],
+        "y\ny\ny\ny\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let s = state(&p[4]);
+    let delta = s["outputs"][0]["text"].as_str().unwrap();
+    assert!(
+        delta.contains("-beta") && delta.contains("+new") && !delta.contains("alpha"),
+        "{delta}"
+    );
+    assert_eq!(state(&p[5])["outputs"][0]["text"], "alpha\nnew\ngamma\n");
+    assert_eq!(state(&p[7])["outputs"][0]["text"], "$(echo executed)\n");
+}
+
+#[test]
+fn async_output_is_addressable_after_wait() {
+    let (out, p) = run(
+        vec![
+            "bg sleep 0.1; echo ready; exit 5",
+            "echo foreground",
+            "await j1",
+            "answer done",
+        ],
+        "y\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(p[1].contains("j1"));
+    let s = state(&p[3]);
+    assert!(
+        s["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["job"] == "j1" && r["exit"] == 5)
+    );
+    assert!(
+        s["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["text"] == "ready\n")
+    );
+}
+
+#[test]
+fn replace_uses_original_lines_and_delta_uses_original_snapshot() {
+    let (out, p) = run(
+        vec![
+            "read demo.txt",
+            "replace r1:2-2 <<'EOF'\nnew\nEOF",
+            "delta r1",
+            "cat demo.txt",
+            "answer done",
+        ],
+        "y\ny\ny\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let s = state(&p[3]);
+    let diff = s["outputs"][0]["text"].as_str().unwrap();
+    assert!(diff.contains("-beta") && diff.contains("+new"));
+    assert_eq!(state(&p[4])["outputs"][0]["text"], "alpha\nnew\ngamma\n");
+}
+
+#[test]
+fn stale_edits_fail_closed() {
+    let (out, _) = run(
+        vec![
+            "read demo.txt",
+            "echo changed > demo.txt",
+            "replace r1:1-1 <<'EOF'\nwrong\nEOF",
+        ],
+        "y\ny\ny\n",
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("file changed"),
+        "{out:?}"
+    );
+}
