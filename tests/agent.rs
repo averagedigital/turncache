@@ -14,6 +14,7 @@ fn run(actions: Vec<&'static str>, approvals: &str) -> (std::process::Output, Ve
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
         .current_dir(dir.path())
+        .env("HOME", dir.path())
         .args(["--endpoint", &endpoint, "--model", "test", "find the fruit"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -507,7 +508,9 @@ fn interactive_workflow_prints_visible_output() {
 fn responses_sends_stateless_input_and_reads_message_after_reasoning() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let home = tempfile::tempdir().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .env("HOME", home.path())
         .args(["--endpoint", &endpoint, "--model", "test", "fruit"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -532,7 +535,7 @@ fn responses_sends_stateless_input_and_reads_message_after_reasoning() {
     let mut buf = vec![0; len];
     reader.read_exact(&mut buf).unwrap();
     let body: Value = serde_json::from_slice(&buf).unwrap();
-    let reply=json!({"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"answer apple"}]}],"usage":{"input_tokens":11,"output_tokens":2}}).to_string();
+    let reply=json!({"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"answer apple"}]}],"usage":{"input_tokens":11,"output_tokens":2,"input_tokens_details":{"cached_tokens":7}}}).to_string();
     write!(
         socket,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -551,6 +554,28 @@ fn responses_sends_stateless_input_and_reads_message_after_reasoning() {
     );
     assert_eq!(out.stdout, b"apple\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains("input_tokens=11 output_tokens=2"));
+    let sessions = metrics(home.path());
+    assert_eq!(sessions.len(), 1);
+    let events = &sessions[0];
+    assert_eq!(events[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(events[0]["build"].as_str().is_some_and(|s| !s.is_empty()));
+    let call = events.iter().find(|e| e["event"] == "call").unwrap();
+    assert_eq!(call["model"], "test");
+    assert_eq!(call["cached_tokens"], 7);
+    assert_eq!(call["input_tokens"], 11);
+    assert_eq!(call["output_tokens"], 2);
+    assert_eq!(
+        call["context_bytes"],
+        body["input"][0]["content"].as_str().unwrap().len()
+    );
+    let end = events.last().unwrap();
+    assert_eq!(end["calls"], 1);
+    assert_eq!(end["cached_tokens"], 7);
+    assert!(end["wall_ms"].is_u64());
+    let log = serde_json::to_string(&events).unwrap();
+    for secret in ["fruit", "apple", "127.0.0.1", home.path().to_str().unwrap()] {
+        assert!(!log.contains(secret));
+    }
 }
 
 #[test]
@@ -580,4 +605,77 @@ fn signed_in_launch_uses_chatgpt_unless_endpoint_is_explicit() {
         text.contains("localhost:9000") && !text.contains("Error"),
         "{text}"
     );
+}
+
+fn metrics(home: &std::path::Path) -> Vec<Vec<Value>> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::read_dir(home.join(".local/share/turncache/.metrics"))
+        .unwrap()
+        .map(|f| {
+            let p = f.unwrap().path();
+            assert_eq!(p.extension().unwrap(), "jsonl");
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn metrics_rotate_on_new_and_resume_without_recounting_history() {
+    let home = tempfile::tempdir().unwrap();
+    let out = terminal(
+        home.path(),
+        "/exec quiet echo private-marker\n/exec again r1\n/exec delta r1\n/exec recall r1\n/metrics\n/save demo\n/new\n/resume demo\n/exec again r1\n/quit\n",
+        &["--autonomous"],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("replays") && !text.contains("Error"),
+        "{text}"
+    );
+    let sessions = metrics(home.path());
+    assert_eq!(sessions.len(), 3);
+    let mut totals: Vec<_> = sessions
+        .iter()
+        .map(|events| {
+            assert_eq!(events[0]["event"], "start");
+            assert!(
+                !serde_json::to_string(events)
+                    .unwrap()
+                    .contains("private-marker")
+            );
+            let end = events.last().unwrap();
+            assert_eq!(end["event"], "end");
+            assert_eq!(end["calls"], 0);
+            (
+                end["replays"].as_u64().unwrap(),
+                end["recalls"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    totals.sort();
+    assert_eq!(totals, [(0, 0), (1, 0), (2, 1)]);
+}
+
+#[test]
+fn no_model_is_not_an_inference_attempt() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .env("HOME", home.path())
+        .env_remove("TURNCACHE_MODEL")
+        .arg("hello")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let events = metrics(home.path());
+    let end = events[0].last().unwrap();
+    assert_eq!(end["reason"], "error");
+    assert_eq!(end["calls"], 0);
 }

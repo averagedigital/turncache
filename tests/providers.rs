@@ -23,6 +23,7 @@ esac
     fs::write(dir.path().join("mode"), mode).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .env("HOME", dir.path())
         .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
         .env("TURNCACHE_API_KEY", "unused")
         .env("OPENAI_API_KEY", "unused")
