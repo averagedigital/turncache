@@ -502,3 +502,53 @@ fn interactive_workflow_prints_visible_output() {
             .any(|line| line == "red")
     );
 }
+
+#[test]
+fn responses_sends_stateless_input_and_reads_message_after_reasoning() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .args(["--endpoint", &endpoint, "--model", "test", "fruit"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut socket, _) = listener.accept().unwrap();
+    let mut reader = BufReader::new(&socket);
+    let headers: Vec<_> = reader
+        .by_ref()
+        .lines()
+        .map(Result::unwrap)
+        .take_while(|s| !s.is_empty())
+        .collect();
+    let len = headers
+        .iter()
+        .find_map(|s| {
+            s.to_lowercase()
+                .strip_prefix("content-length: ")
+                .map(|n| n.parse::<usize>().unwrap())
+        })
+        .unwrap();
+    let mut buf = vec![0; len];
+    reader.read_exact(&mut buf).unwrap();
+    let body: Value = serde_json::from_slice(&buf).unwrap();
+    let reply=json!({"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"answer apple"}]}],"usage":{"input_tokens":11,"output_tokens":2}}).to_string();
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        reply.len(),
+        reply
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(body["store"], false);
+    assert!(body["instructions"].is_string());
+    assert!(
+        body["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("fruit")
+    );
+    assert_eq!(out.stdout, b"apple\n");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("input_tokens=11 output_tokens=2"));
+}
