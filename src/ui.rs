@@ -1,4 +1,5 @@
-use anyhow::{Result, bail, ensure};
+mod sidebar;
+use anyhow::{Result, bail};
 use crossterm::{
     event::{self, Event, KeyCode as K, KeyEventKind, KeyModifiers as M},
     execute,
@@ -42,6 +43,7 @@ const WHITE: Color = Color::Rgb(250, 248, 248);
 const FADE: Color = Color::Rgb(169, 164, 168);
 const ROSE: Color = Color::Rgb(255, 176, 178);
 const RED: Color = Color::Rgb(255, 76, 83);
+const PANEL: Color = Color::Rgb(36, 35, 37);
 const SELECTED: Color = Color::Rgb(93, 20, 29);
 
 pub fn usage(v: &serde_json::Value) -> String {
@@ -104,7 +106,7 @@ fn message_rows(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-fn style(line: &str) -> Line<'_> {
+fn style(line: &str) -> Line<'static> {
     if let Some((id, details)) = line.split_once("  ·  exit ") {
         let status = if details.starts_with("0 ") {
             WHITE
@@ -112,9 +114,9 @@ fn style(line: &str) -> Line<'_> {
             RED
         };
         return Line::from(vec![
-            id.bold().fg(status),
+            id.to_owned().bold().fg(status),
             "  ·  exit ".fg(FADE),
-            details.fg(status),
+            details.to_owned().fg(status),
         ]);
     }
     let color = if line.starts_with('+') {
@@ -127,7 +129,7 @@ fn style(line: &str) -> Line<'_> {
     {
         RED
     } else if line.starts_with('#') {
-        return Line::from(line.bold().fg(WHITE));
+        return Line::from(line.to_owned().bold().fg(WHITE));
     } else if line.starts_with("  │") || line.starts_with("  ╰") {
         ROSE
     } else if line.contains(" · ") {
@@ -138,14 +140,127 @@ fn style(line: &str) -> Line<'_> {
     Line::from(
         line.split_inclusive('`')
             .enumerate()
-            .map(|(i, s)| if i % 2 == 1 { s.fg(WHITE) } else { s.fg(color) })
+            .map(|(i, s)| {
+                if i % 2 == 1 {
+                    s.to_owned().fg(WHITE)
+                } else {
+                    s.to_owned().fg(color)
+                }
+            })
             .collect::<Vec<_>>(),
     )
 }
 
+fn activity(text: &str, width: usize) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+    let mut row = text.to_string();
+    if row.width() > width {
+        let mut left = width.saturating_sub(1);
+        row = text
+            .chars()
+            .take_while(|c| {
+                let Some(n) = left.checked_sub(c.width().unwrap_or(0)) else {
+                    return false;
+                };
+                left = n;
+                true
+            })
+            .collect();
+        row.push('…');
+    }
+    let failure = row.starts_with("  ×");
+    let (id, detail) = row.split_once("  ·  ").unwrap_or((&row, ""));
+    let mut spans = vec![id.to_owned().fg(if failure { RED } else { ROSE }).bold()];
+    if !detail.is_empty() {
+        spans.push(format!("  ·  {detail}").fg(if failure { WHITE } else { FADE }));
+    }
+    Line::from(spans)
+}
+
+fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    let mut fence = false;
+    for raw in text.split('\n') {
+        if raw.trim_start().starts_with("```") {
+            fence = !fence;
+            continue;
+        }
+        let title = raw.trim_start_matches('#');
+        let heading = !fence && title.len() != raw.len() && title.starts_with(' ');
+        let body = if heading { title.trim_start() } else { raw };
+        let rows = if fence {
+            wrapped(body, width)
+        } else {
+            message_rows(body, width)
+        };
+        let mut bold = false;
+        let mut code = false;
+        for row in rows {
+            let mut line = Line::from(if lines.is_empty() {
+                "• ".fg(RED)
+            } else {
+                "  ".fg(FADE)
+            });
+            if fence {
+                line.spans.push(row.fg(WHITE));
+                line.spans
+                    .push(" ".repeat((width + 2).saturating_sub(line.width())).into());
+                lines.push(line.bg(PANEL));
+                continue;
+            }
+            let mut chars = row.chars().peekable();
+            let mut part = String::new();
+            while let Some(c) = chars.next() {
+                let strong = !code && c == '*' && chars.peek() == Some(&'*');
+                if c != '`' && !strong {
+                    part.push(c);
+                    continue;
+                }
+                if !part.is_empty() {
+                    line.spans.push(if code {
+                        part.fg(ROSE).bg(PANEL)
+                    } else if bold || heading {
+                        part.fg(WHITE).bold()
+                    } else {
+                        part.fg(WHITE)
+                    });
+                    part = String::new();
+                }
+                if strong {
+                    chars.next();
+                    bold = !bold;
+                } else {
+                    code = !code;
+                }
+            }
+            if !part.is_empty() {
+                line.spans.push(if code {
+                    part.fg(ROSE).bg(PANEL)
+                } else if bold || heading {
+                    part.fg(WHITE).bold()
+                } else {
+                    part.fg(WHITE)
+                });
+            }
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+#[derive(Debug)]
+pub struct Declined;
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("command declined")
+    }
+}
+impl std::error::Error for Declined {}
+
 #[derive(Default)]
 pub struct Ui {
     term: Option<DefaultTerminal>,
+    pub autosave: Option<crate::saved::Autosave>,
     pub interactive: bool,
     pub autonomous: bool,
     pub lines: Vec<String>,
@@ -154,6 +269,8 @@ pub struct Ui {
     pub usage_line: Line<'static>,
     pub stream: String,
     pub pending: String,
+    pub sessions: Vec<String>,
+    pub(crate) sidebar: sidebar::Sidebar,
     pub models: Vec<(String, String)>,
     pub subscription: bool,
     choice: usize,
@@ -164,7 +281,13 @@ pub struct Ui {
     index: usize,
     dirty: bool,
     pub busy: bool,
-    pub confirm: bool,
+    selected: bool,
+    review_hidden: bool,
+    pub queued: std::collections::VecDeque<String>,
+    confirm: bool,
+    prompt: String,
+    decision: Option<bool>,
+    page: usize,
 }
 
 impl Drop for Ui {
@@ -243,6 +366,20 @@ impl Ui {
         }
         self.usage_line = Line::from(spans);
     }
+    pub fn preview(&mut self, content: &str) {
+        if self.is_terminal() && crate::commands::answer_text(content).is_some() {
+            self.stream.clear();
+            self.stream.push_str(content);
+            self.dirty = true;
+        }
+    }
+    pub fn interrupted(&mut self, content: &str) {
+        self.stream.clear();
+        if let Some(text) = crate::commands::answer_text(content) {
+            self.log(format!("• {text}\n"));
+            self.log("Incomplete reply  ·  received text retained");
+        }
+    }
     pub fn answer(&mut self, text: &str) {
         self.stream.clear();
         if self.interactive {
@@ -271,6 +408,23 @@ impl Ui {
         self.dirty = false;
         Ok(())
     }
+    pub fn reset_editor(&mut self) {
+        self.history.clear();
+        self.index = 0;
+        self.input.clear();
+        self.cursor = 0;
+        self.scroll = 0;
+        self.selected = false;
+        self.choice = 0;
+        self.queued.clear();
+        self.pending.clear();
+    }
+    pub fn browse(&mut self) -> Result<()> {
+        self.sessions = crate::saved::list()?;
+        self.sidebar.open(crate::saved::chats(&self.sessions));
+        self.dirty = true;
+        Ok(())
+    }
     pub fn pick_model(&mut self) {
         self.input = "/model ".into();
         self.cursor = self.input.len();
@@ -278,8 +432,16 @@ impl Ui {
         self.dirty = true;
     }
     fn choices(&self) -> Vec<(&str, &str)> {
-        if self.busy || self.confirm || !self.input.starts_with('/') {
+        if self.confirm || !self.input.starts_with('/') {
             return Vec::new();
+        }
+        if let Some(prefix) = self.input.strip_prefix("/resume ") {
+            return self
+                .sessions
+                .iter()
+                .filter(|name| name.starts_with(prefix))
+                .map(|name| (name.as_str(), "Resume session"))
+                .collect();
         }
         if let Some(prefix) = self.input.strip_prefix("/model ") {
             let mut rows: Vec<_> = self
@@ -301,8 +463,121 @@ impl Ui {
             })
             .collect()
     }
-    fn render(&self, f: &mut Frame) {
-        let w = usize::from(f.area().width.saturating_sub(4)).max(1);
+    fn approval_panel(&mut self, f: &mut Frame) -> Rect {
+        let area = f.area();
+        self.review_hidden = area.width < 26 || area.height < 7;
+        if self.review_hidden {
+            self.decision = None;
+            f.render_widget(
+                Paragraph::new("Resize to review\nEsc to decline").fg(ROSE),
+                area,
+            );
+            return Rect::default();
+        }
+        let width = usize::from(area.width.saturating_sub(4)).max(1);
+        let (title, details) = self
+            .prompt
+            .split_once('\n')
+            .unwrap_or(("Allow this action?", self.prompt.as_str()));
+        let mut lines: Vec<Line> = wrapped(title, width)
+            .into_iter()
+            .map(|s| Line::from(format!("  {s}").fg(WHITE).bold()))
+            .collect();
+        if area.height >= 12 {
+            lines.push(Line::default());
+        }
+        for detail in details.lines() {
+            for row in wrapped(detail, width) {
+                if detail.starts_with("$ ") {
+                    let mut spans = vec![Span::raw("  ")];
+                    for (i, word) in row.split_inclusive(char::is_whitespace).enumerate() {
+                        let color = match word.trim() {
+                            "$" => WHITE,
+                            s if s.starts_with('-') => ROSE,
+                            s if s.starts_with('\'') || s.starts_with('"') => {
+                                Color::Rgb(175, 213, 163)
+                            }
+                            _ if i == 1 && row.starts_with("$ ") => Color::Rgb(176, 197, 245),
+                            _ => WHITE,
+                        };
+                        spans.push(word.to_owned().fg(color));
+                    }
+                    lines.push(Line::from(spans));
+                } else if let Some((key, value)) = row.split_once(": ") {
+                    lines.push(Line::from(vec![
+                        format!("  {key}: ").fg(FADE),
+                        value.to_owned().fg(WHITE),
+                    ]));
+                } else {
+                    lines.push(Line::from(format!("  {row}").fg(WHITE)));
+                }
+            }
+        }
+        let height = (lines.len() + 5).min(area.height as usize) as u16;
+        let [chat, panel] = Layout::vertical([C::Min(0), C::Length(height)]).areas(area);
+        let available = usize::from(height.saturating_sub(4)).max(1);
+        let pages = lines.len().div_ceil(available);
+        self.page = self.page.min(pages.saturating_sub(1));
+        let mut rows: Vec<_> = lines
+            .into_iter()
+            .skip(self.page * available)
+            .take(available)
+            .collect();
+        while rows.len() < available {
+            rows.push(Line::default());
+        }
+        for (allow, label) in [(true, "1. Allow once"), (false, "2. Decline")] {
+            let selected = self.decision == Some(allow);
+            let mut line = Line::from(vec![
+                if selected {
+                    "› ".fg(RED).bold()
+                } else {
+                    "  ".into()
+                },
+                label.fg(WHITE).bold(),
+            ]);
+            line.spans.push(
+                " ".repeat((area.width as usize).saturating_sub(line.width()))
+                    .into(),
+            );
+            rows.push(if selected { line.bg(SELECTED) } else { line });
+        }
+        let help = if !self.input.is_empty() && pages == 1 {
+            "  ↑↓ select   Enter confirm   Esc decline".into()
+        } else if width < 50 && pages > 1 {
+            format!(" PgUp/PgDn {}/{}  ↵ OK  Esc no", self.page + 1, pages)
+        } else if width < 40 {
+            " ↑↓  Enter OK  Esc no".into()
+        } else if pages > 1 {
+            format!(
+                "  PgUp/PgDn {}/{}   ↑↓ select   Enter confirm   Esc no",
+                self.page + 1,
+                pages
+            )
+        } else {
+            "  1 allow   2 decline   ↑↓ select   Enter confirm".into()
+        };
+        rows.push(Line::from(help.fg(FADE)));
+        f.render_widget(
+            Paragraph::new(rows)
+                .bg(PANEL)
+                .block(Block::default().padding(ratatui::widgets::Padding::top(1))),
+            panel,
+        );
+        chat
+    }
+    fn render(&mut self, f: &mut Frame) {
+        let chat = if self.confirm {
+            self.approval_panel(f)
+        } else if self.sidebar.visible {
+            self.sidebar.render(f)
+        } else {
+            f.area()
+        };
+        if chat.width == 0 || chat.height == 0 {
+            return;
+        }
+        let w = usize::from(chat.width.saturating_sub(4)).max(1);
         let input = wrapped(&self.input, w);
         let rows = input.len().clamp(1, 5);
         let choices = self.choices();
@@ -313,12 +588,12 @@ impl Ui {
         let [head, body, bar, menu, edit, foot] = Layout::vertical([
             C::Length(2),
             C::Min(1),
-            C::Length(1),
+            C::Length(u16::from(!self.confirm)),
             C::Length(size as u16),
-            C::Length(rows as u16 + 2),
-            C::Length(1),
+            C::Length(if self.confirm { 0 } else { rows as u16 + 2 }),
+            C::Length(u16::from(!self.confirm)),
         ])
-        .areas(f.area());
+        .areas(chat);
         let dir = std::env::current_dir()
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -343,7 +618,9 @@ impl Ui {
             head,
         );
         let mut lines = Vec::new();
-        let live = clean(&self.stream);
+        let live = crate::commands::answer_text(&self.stream)
+            .map(clean)
+            .unwrap_or_default();
         let count = body.height as usize;
         for (s, streaming) in self
             .lines
@@ -355,26 +632,41 @@ impl Ui {
             if lines.len() >= count + self.scroll {
                 break;
             }
-            let user = s.starts_with("› ");
-            if user || s.starts_with("• ") || (streaming && !live.is_empty()) {
-                let text = s
-                    .strip_prefix("› ")
-                    .or_else(|| s.strip_prefix("• "))
-                    .unwrap_or(s);
-                let mut rows =
-                    message_rows(&text.replace('\t', "    "), w.saturating_sub(2).max(1));
-                if user {
-                    rows.insert(0, String::new());
-                    rows.push(String::new());
-                }
+            if streaming && s.is_empty() {
+                continue;
+            }
+            if streaming || s.starts_with("• ") {
+                let text = if streaming {
+                    s.as_str()
+                } else {
+                    &s["• ".len()..]
+                };
+                lines.extend(
+                    markdown(&text.replace('\t', "    "), w.saturating_sub(2).max(1))
+                        .into_iter()
+                        .rev(),
+                );
+                lines.push(Line::default());
+                continue;
+            }
+            if let Some(text) = s.strip_prefix("› ") {
+                let rows = message_rows(&text.replace('\t', "    "), w.saturating_sub(2).max(1));
+                let bg = Color::Rgb(43, 41, 43);
+                lines.push(Line::from(" ".repeat(w)).bg(bg));
                 for (i, row) in rows.into_iter().enumerate().rev() {
-                    let prefix = match (user, i) {
-                        (true, 1) => "› ",
-                        (false, 0) => "• ",
-                        _ => "  ",
-                    };
-                    lines.push((format!("{prefix}{row}"), Some(user)));
+                    let mut line = Line::from(vec![
+                        if i == 0 { "› ".fg(RED) } else { "  ".into() },
+                        row.fg(WHITE),
+                    ]);
+                    line.spans
+                        .push(" ".repeat(w.saturating_sub(line.width())).into());
+                    lines.push(line.bg(bg));
                 }
+                lines.push(Line::from(" ".repeat(w)).bg(bg));
+                continue;
+            }
+            if s.starts_with("  ✓ ") || s.starts_with("  × ") {
+                lines.push(activity(s, w));
                 continue;
             }
             for line in s.rsplit('\n') {
@@ -385,53 +677,28 @@ impl Ui {
                     wrapped(&line.replace('\t', "    "), w)
                         .into_iter()
                         .rev()
-                        .map(|row| (row, None)),
+                        .map(|row| style(&row)),
                 );
             }
         }
         let offset = self.scroll.min(lines.len().saturating_sub(count));
         let visible = lines
-            .iter()
+            .into_iter()
             .skip(offset)
             .take(count)
             .rev()
-            .map(|(s, role)| match role {
-                None => style(s),
-                Some(user) => {
-                    let split = s.chars().next().map_or(0, char::len_utf8);
-                    let mut row = Line::from(vec![
-                        s[..split].fg(if *user { RED } else { FADE }).bold(),
-                        s[split..].fg(WHITE),
-                    ]);
-                    if *user {
-                        row.spans
-                            .push(" ".repeat(w.saturating_sub(row.width())).into());
-                        row.bg(Color::Rgb(43, 41, 43))
-                    } else {
-                        row
-                    }
-                }
-            })
             .collect::<Vec<_>>();
         f.render_widget(
             Paragraph::new(visible)
                 .block(Block::default().padding(ratatui::widgets::Padding::horizontal(2))),
             body,
         );
-        let (label, tint) = if self.confirm {
-            ("APPROVE  y / N", RED)
-        } else if self.busy {
-            ("WORKING", ROSE)
-        } else {
-            ("READY", WHITE)
-        };
+        if self.confirm {
+            return;
+        }
         f.render_widget(
-            Paragraph::new(Line::from(
-                vec![format!("  ● {label}   ").bold().fg(tint)]
-                    .into_iter()
-                    .chain(self.usage_line.spans.iter().cloned())
-                    .collect::<Vec<_>>(),
-            )),
+            Paragraph::new(self.usage_line.clone())
+                .block(Block::default().padding(ratatui::widgets::Padding::horizontal(2))),
             bar,
         );
         if size > 0 {
@@ -450,11 +717,15 @@ impl Ui {
                 .map(|(i, (name, hint))| {
                     let active = i == self.choice;
                     let marker = if active { " › " } else { "   " };
-                    let row = Line::from(vec![
+                    let mut row = Line::from(vec![
                         marker.fg(RED).bold(),
                         format!("{name:width$}  ").fg(WHITE).bold(),
                         hint.fg(if active { WHITE } else { FADE }),
                     ]);
+                    row.spans.push(
+                        " ".repeat((menu.width as usize).saturating_sub(row.width()))
+                            .into(),
+                    );
                     if active { row.bg(SELECTED) } else { row }
                 })
                 .collect::<Vec<_>>();
@@ -474,11 +745,15 @@ impl Ui {
                     } else {
                         "   ".into()
                     },
-                    l.as_str().fg(WHITE),
+                    if self.selected {
+                        l.as_str().fg(WHITE).bg(SELECTED)
+                    } else {
+                        l.as_str().fg(WHITE)
+                    },
                 ])
             })
             .collect::<Vec<_>>();
-        if self.input.is_empty() && !self.confirm {
+        if self.input.is_empty() {
             editor = vec![Line::from(vec![
                 " › ".bold().fg(RED),
                 "Ask a question or type /help".fg(FADE),
@@ -494,27 +769,43 @@ impl Ui {
         );
         let help = if size > 0 {
             "  ↑↓ select   Enter choose   Tab fill   Esc cancel"
-        } else if self.confirm {
-            "  y approve    n decline    PgUp review"
         } else if self.busy {
             "  Esc stop    Enter steer    PgUp scroll"
         } else {
-            "  / commands    Tab complete    Alt+Enter newline    Ctrl+P sessions    Esc clear"
+            "  / commands   Tab complete   ← chats   Ctrl+U clear   Alt+Enter newline"
         };
         f.render_widget(Paragraph::new(help.fg(FADE)), foot);
-        if !self.confirm && edit.height >= 3 && edit.width > 4 {
+        if !self.sidebar.visible && edit.height >= 3 && edit.width > 4 {
             let col = prefix
                 .last()
                 .map(|s| unicode_width::UnicodeWidthStr::width(s.as_str()))
                 .unwrap_or(0);
-            f.set_cursor_position((3 + col as u16, edit.y + (prefix.len() - start) as u16));
+            f.set_cursor_position((
+                edit.x + 3 + col as u16,
+                edit.y + (prefix.len() - start) as u16,
+            ));
         }
     }
     fn key(&mut self, e: Event) -> Result<Option<String>> {
         self.dirty = true;
+        if self.sidebar.visible && !self.confirm {
+            if let Event::Key(k) = e
+                && k.kind != KeyEventKind::Release
+            {
+                return Ok(self.sidebar.key(k.code));
+            }
+            return Ok(None);
+        }
         if let Event::Paste(text) = e {
             self.choice = 0;
-            if !self.confirm {
+            if self.confirm {
+                self.decision = None;
+            } else {
+                if self.selected {
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.selected = false;
+                }
                 let s = clean(&text.replace('\r', "\n"));
                 self.input.insert_str(self.cursor, &s);
                 self.cursor += s.len();
@@ -526,6 +817,47 @@ impl Ui {
             return Ok(None);
         }
         let ctrl = k.modifiers.contains(M::CONTROL);
+        if self.confirm {
+            if k.kind != KeyEventKind::Press {
+                return Ok(None);
+            }
+            if ctrl && k.code == K::Char('c') {
+                bail!("cancelled");
+            }
+            if !k.modifiers.is_empty() {
+                self.decision = None;
+                return Ok(None);
+            }
+            match k.code {
+                K::Esc => return Ok(Some("n".into())),
+                K::PageUp => self.page = self.page.saturating_sub(1),
+                K::PageDown => self.page = self.page.saturating_add(1),
+                K::Char('2') => return Ok(Some("n".into())),
+                _ if self.review_hidden => return Ok(None),
+                K::Char('1') if self.input.is_empty() => return Ok(Some("y".into())),
+                K::Up => self.decision = Some(true),
+                K::Down => self.decision = Some(false),
+                K::Enter => {
+                    return Ok(self
+                        .decision
+                        .map(|yes| if yes { "y".into() } else { "n".into() }));
+                }
+                _ => self.decision = None,
+            }
+            return Ok(None);
+        }
+        if ctrl && k.code == K::Char('a') {
+            self.selected = !self.input.is_empty();
+            return Ok(None);
+        }
+        if (ctrl && k.code == K::Char('u'))
+            || (self.selected && !ctrl && matches!(k.code, K::Char(_) | K::Backspace | K::Delete))
+        {
+            self.input.clear();
+            self.cursor = 0;
+            self.choice = 0;
+        }
+        self.selected = false;
         if matches!(k.code, K::Up | K::Down | K::Tab | K::Enter) && k.modifiers.is_empty() {
             let choices = self.choices();
             if !choices.is_empty() {
@@ -541,10 +873,12 @@ impl Ui {
                     }
                     _ => {
                         let name = choices[self.choice.min(n - 1)].0;
-                        let needs_arg =
-                            matches!(name, "/exec" | "/logs" | "/stop" | "/save" | "/resume");
+                        let needs_arg = (self.busy && name == "/model")
+                            || matches!(name, "/exec" | "/logs" | "/stop" | "/save" | "/resume");
                         self.input = if name.starts_with('/') {
                             name.to_string()
+                        } else if self.input.starts_with("/resume ") {
+                            format!("/resume {name}")
                         } else {
                             format!("/model {name}")
                         };
@@ -563,19 +897,19 @@ impl Ui {
             K::PageUp => self.scroll = self.scroll.saturating_add(8).min(10000),
             K::PageDown => self.scroll = self.scroll.saturating_sub(8),
             K::Char('c') if ctrl => {
-                if self.busy || self.confirm {
+                if self.busy {
                     bail!("cancelled")
                 }
                 return Ok(Some("/quit".into()));
-            }
-            _ if self.confirm => {
-                return Ok(Some(if k.code == K::Char('y') { "y" } else { "n" }.into()));
             }
             K::Esc if self.busy => bail!("cancelled"),
             K::Esc => {
                 self.input.clear();
                 self.cursor = 0;
                 self.scroll = 0;
+            }
+            K::Left if self.cursor == 0 && k.modifiers.is_empty() => {
+                return Ok(Some("/sessions".into()));
             }
             K::Char('p') if ctrl => return Ok(Some("/sessions".into())),
             K::Char('d') if ctrl && self.input.is_empty() => return Ok(Some("/quit".into())),
@@ -670,19 +1004,71 @@ impl Ui {
         if let Some(s) = self.input(wait)?
             && !s.is_empty()
         {
+            if s.trim() == "/sessions" {
+                if let Err(e) = self.browse() {
+                    self.log(format!("Error  ·  {e:#}"));
+                }
+                return Ok(());
+            }
+            if s.trim_start().starts_with('/') {
+                self.queued.push_back(s);
+                self.log("  › Command queued until task ends");
+                return Ok(());
+            }
             self.pending.push_str(&s);
             self.pending.push('\n');
-            self.log("› instruction queued");
+            self.log(format!("› {s}"));
         }
         Ok(())
     }
+    pub fn approve_command(
+        &mut self,
+        cmd: &str,
+        vars: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        if self.is_terminal() && self.autonomous {
+            return Ok(());
+        }
+        if !self.is_terminal() {
+            if !vars.is_empty() {
+                self.log(format!("environment {vars:?}"));
+            }
+            return self.approve(&format!("Run in current directory (no sandbox)? {cmd:?}"));
+        }
+        let mut prompt = format!(
+            "Would you like to run this command?\nEnvironment: local  ·  No sandbox\nDirectory: {:?}",
+            std::env::current_dir()?
+        );
+        if !vars.is_empty() {
+            prompt.push_str(&format!("\nVariables: {vars:?}"));
+        }
+        let mut command = String::new();
+        for c in cmd.chars() {
+            match c {
+                '\'' | '"' | '\\' => command.push(c),
+                _ => command.extend(c.escape_debug()),
+            }
+        }
+        prompt.push_str(&format!("\n\n$ {command}"));
+        self.ask(&prompt, "")
+    }
     pub fn approve(&mut self, prompt: &str) -> Result<()> {
+        self.ask(prompt, prompt.lines().next().unwrap_or(prompt))
+    }
+    fn ask(&mut self, prompt: &str, action: &str) -> Result<()> {
         self.stream.clear();
         if self.autonomous {
             self.log(format!("AUTO  ·  {prompt}"));
             return Ok(());
         }
-        self.log(format!("{prompt} [y/N]"));
+        if self.is_terminal() {
+            self.prompt = clean(prompt);
+            self.decision = None;
+            self.page = 0;
+            self.dirty = true;
+        } else {
+            self.log(format!("{prompt} [y/N]"));
+        }
         self.confirm = true;
         self.scroll = 0;
         let result = loop {
@@ -692,8 +1078,19 @@ impl Ui {
             }
         };
         self.confirm = false;
+        self.prompt.clear();
         self.dirty = true;
-        ensure!(result?.as_deref() == Some("y"), "command declined");
+        let approved = result?.as_deref() == Some("y");
+        if self.is_terminal() && !approved && action.is_empty() {
+            self.log("  × Command declined");
+        }
+        if self.is_terminal() && !action.is_empty() {
+            let decision = if approved { "Allowed" } else { "Declined" };
+            self.log(format!("  {decision}  ·  {action}"));
+        }
+        if !approved {
+            return Err(Declined.into());
+        }
         Ok(())
     }
 }
@@ -808,7 +1205,8 @@ fn compact_session_meter_omits_empty_jobs_and_unknown_cache() {
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(72, 12)).unwrap();
     term.draw(|f| ui.render(f)).unwrap();
     let s = format!("{:?}", term.backend().buffer());
-    let s = s.lines().find(|line| line.contains("READY")).unwrap();
+    assert!(!s.contains("READY"));
+    let s = s.lines().find(|line| line.contains("12.5k")).unwrap();
     assert!(
         s.contains("12.5k")
             && s.contains("95")
@@ -838,4 +1236,273 @@ fn conversation_uses_distinct_rows_and_whole_words() {
             && !s.contains("Turncache"),
         "{s}"
     );
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    fn press(ui: &mut Ui, key: K) -> Option<String> {
+        ui.key(Event::Key(event::KeyEvent::new(key, M::NONE)))
+            .unwrap()
+    }
+    #[test]
+    fn approval_waits_for_explicit_choice_and_preserves_draft() {
+        let mut ui = Ui::default();
+        ui.input = "draft".into();
+        ui.cursor = 5;
+        ui.confirm = true;
+        for key in [K::Enter, K::Char('x'), K::Down, K::Up] {
+            assert_eq!(press(&mut ui, key), None, "{key:?}");
+        }
+        assert_eq!(press(&mut ui, K::Enter).as_deref(), Some("y"));
+        assert_eq!(ui.input, "draft");
+        assert_eq!(ui.cursor, 5);
+    }
+    #[test]
+    fn paste_and_modified_keys_cannot_approve() {
+        let mut ui = Ui::default();
+        ui.confirm = true;
+        assert_eq!(ui.key(Event::Paste("y\n".into())).unwrap(), None);
+        assert_eq!(
+            ui.key(Event::Key(event::KeyEvent::new(K::Char('y'), M::CONTROL)))
+                .unwrap(),
+            None
+        );
+        assert_eq!(press(&mut ui, K::Enter), None);
+        assert_eq!(press(&mut ui, K::Esc).as_deref(), Some("n"));
+    }
+    #[test]
+    fn long_paste_keeps_the_last_line() {
+        let mut ui = Ui::default();
+        let text = "строка\n".repeat(900) + "конец";
+        ui.key(Event::Paste(text.clone())).unwrap();
+        assert_eq!(press(&mut ui, K::Enter), Some(text));
+    }
+}
+
+#[test]
+fn approval_has_scrollable_details_and_fixed_actions() {
+    let mut ui = Ui::default();
+    ui.confirm = true;
+    ui.prompt = "Run command?  ·  No sandbox\n".to_string() + &"first ".repeat(120) + "LAST";
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(54, 14)).unwrap();
+    term.draw(|f| ui.render(f)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    for text in [
+        "Run command?",
+        "No sandbox",
+        "first",
+        "Allow once",
+        "Decline",
+        "PgDn",
+    ] {
+        assert!(screen.contains(text), "{screen}");
+    }
+    assert!(!screen.contains("LAST"));
+    for _ in 0..15 {
+        ui.key(Event::Key(event::KeyEvent::new(K::PageDown, M::NONE)))
+            .unwrap();
+    }
+    term.draw(|f| ui.render(f)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(
+        screen.contains("LAST") && screen.contains("Allow once"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn steering_text_does_not_authorize_an_action() {
+    let mut ui = Ui::default();
+    ui.confirm = true;
+    for key in [K::Up, K::Char('y'), K::Char('e'), K::Char('s'), K::Enter] {
+        assert_eq!(
+            ui.key(Event::Key(event::KeyEvent::new(key, M::NONE)))
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn command_review_shows_context_and_numbered_actions() {
+    let mut ui = Ui::default();
+    ui.confirm = true;
+    ui.prompt="Would you like to run this command?\nEnvironment: local  ·  No sandbox\nDirectory: project\n\n$ cargo test --locked".into();
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(78, 22)).unwrap();
+    let key = |key| Event::Key(event::KeyEvent::new(key, M::NONE));
+    assert_eq!(ui.key(key(K::Down)).unwrap(), None);
+    term.draw(|f| ui.render(f)).unwrap();
+    let b = term.backend().buffer();
+    let screen = format!("{b:?}");
+    for label in [
+        "Environment: local",
+        "$ cargo test --locked",
+        "1. Allow once",
+        "2. Decline",
+    ] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    let y = (0..22).find(|&y| b[(2, y)].symbol() == "$").unwrap();
+    assert_eq!(b[(2, y)].bg, Color::Rgb(36, 35, 37));
+    assert_ne!(b[(4, y)].fg, b[(15, y)].fg);
+    assert_eq!(ui.key(key(K::Enter)).unwrap().as_deref(), Some("n"));
+}
+
+#[test]
+fn busy_menu_and_clear_shortcut() {
+    let mut ui = Ui::default();
+    ui.busy = true;
+    ui.key(Event::Paste("/mo".into())).unwrap();
+    assert!(ui.choices().iter().any(|c| c.0 == "/model"));
+    ui.key(Event::Key(event::KeyEvent::new(K::Char('u'), M::CONTROL)))
+        .unwrap();
+    assert!(ui.input.is_empty() && ui.cursor == 0 && ui.busy);
+}
+
+#[test]
+fn terminal_hides_protocol_and_renders_markdown() {
+    let mut ui = Ui::default();
+    ui.interactive = true;
+    ui.busy = true;
+    ui.stream = "note private scratch\nbatch\ncat secret_file".into();
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(72, 20)).unwrap();
+    term.draw(|f| ui.render(f)).unwrap();
+    let s = format!("{:?}", term.backend().buffer());
+    assert!(!s.contains("private scratch") && !s.contains("secret_file") && !s.contains("WORKING"));
+    ui.stream = "answer # Итог\n\n**Готово** и `code`\n\n```rs\nlet a = 1;\n```".into();
+    term.draw(|f| ui.render(f)).unwrap();
+    let s = format!("{:?}", term.backend().buffer());
+    assert!(s.contains("Итог") && s.contains("Готово") && s.contains("let a = 1;"));
+    for marker in ["answer #", "**", "`code`", "```"] {
+        assert!(!s.contains(marker), "{marker}");
+    }
+}
+
+#[test]
+fn digit_decides_immediately() {
+    let mut ui = Ui::default();
+    ui.confirm = true;
+    for (c, result) in [('1', "y"), ('2', "n")] {
+        assert_eq!(
+            ui.key(Event::Key(event::KeyEvent::new(K::Char(c), M::NONE)))
+                .unwrap()
+                .as_deref(),
+            Some(result)
+        );
+    }
+}
+
+#[test]
+fn busy_slash_commands_stay_local() {
+    let mut ui = Ui::default();
+    ui.busy = true;
+    ui.key(Event::Paste("/mo".into())).unwrap();
+    ui.key(Event::Key(event::KeyEvent::new(K::Enter, M::NONE)))
+        .unwrap();
+    assert_eq!(ui.input, "/model ");
+    assert!(ui.pending.is_empty());
+}
+
+#[test]
+fn select_all_replaces_the_whole_draft() {
+    let mut ui = Ui::default();
+    for code in [K::Char('я'), K::Backspace, K::Delete] {
+        ui.key(Event::Paste("large\nтекст".repeat(90))).unwrap();
+        ui.key(Event::Key(event::KeyEvent::new(K::Char('a'), M::CONTROL)))
+            .unwrap();
+        ui.key(Event::Key(event::KeyEvent::new(code, M::NONE)))
+            .unwrap();
+        assert_eq!(ui.input, if code == K::Char('я') { "я" } else { "" });
+    }
+}
+
+#[test]
+fn long_activity_is_one_line() {
+    let mut ui = Ui::default();
+    ui.interactive = true;
+    ui.log(format!(
+        "  ✓ r20  ·  15 ms  ·  python3 {}",
+        "X".repeat(1024)
+    ));
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(54, 14)).unwrap();
+    term.draw(|f| ui.render(f)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(screen.contains("r20") && screen.contains("python3") && screen.contains('…'));
+    assert_eq!(screen.lines().filter(|l| l.contains("XXX")).count(), 1);
+}
+
+#[test]
+fn number_in_a_draft_requires_explicit_review() {
+    let mut ui = Ui::default();
+    ui.key(Event::Paste("version ".into())).unwrap();
+    ui.confirm = true;
+    let key = |key| Event::Key(event::KeyEvent::new(key, M::NONE));
+    assert_eq!(ui.key(key(K::Char('1'))).unwrap(), None);
+    assert_eq!(ui.key(key(K::Up)).unwrap(), None);
+    assert_eq!(ui.key(key(K::Enter)).unwrap().as_deref(), Some("y"));
+}
+
+#[test]
+fn session_picker_completes_the_selected_name() {
+    let mut ui = Ui::default();
+    ui.sessions = vec!["auto-123".into(), "demo".into()];
+    ui.key(Event::Paste("/resume au".into())).unwrap();
+    let enter = Event::Key(event::KeyEvent::new(K::Enter, M::NONE));
+    assert_eq!(ui.key(enter).unwrap().as_deref(), Some("/resume auto-123"));
+}
+
+#[test]
+fn sidebar_groups_recent_chats_resizes_and_keeps_draft() {
+    use crate::saved::Chat;
+    let mut ui = Ui::default();
+    ui.key(Event::Paste("draft".into())).unwrap();
+    let chats = [
+        ("alpha", "old", "Older chat", 120),
+        ("beta", "mid", "Another chat", 60),
+        ("alpha", "new", "Свежий чат", 5),
+    ]
+    .map(|(dir, id, title, age)| Chat {
+        project: dir.into(),
+        name: id.into(),
+        title: title.into(),
+        modified: std::time::SystemTime::now() - Duration::from_secs(age),
+    });
+    ui.sidebar.open(chats.to_vec());
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(104, 24)).unwrap();
+    let key = |key| Event::Key(event::KeyEvent::new(key, M::NONE));
+    term.draw(|f| ui.render(f)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(screen.find("Свежий чат").unwrap() < screen.find("Older chat").unwrap());
+    assert!(screen.find("Older chat").unwrap() < screen.find("Another chat").unwrap());
+    let before = ui.sidebar.width;
+    ui.key(key(K::Char('+'))).unwrap();
+    assert!(ui.sidebar.width > before);
+    ui.key(key(K::Char(' '))).unwrap();
+    term.draw(|f| ui.render(f)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(!screen.contains("Older chat") && screen.contains("Another chat"));
+    ui.key(key(K::Right)).unwrap();
+    assert!(!ui.sidebar.visible);
+    assert_eq!(ui.input, "draft");
+    ui.key(key(K::Left)).unwrap();
+    assert_eq!(ui.cursor, 4);
+    ui.key(key(K::Home)).unwrap();
+    assert_eq!(ui.key(key(K::Left)).unwrap().as_deref(), Some("/sessions"));
+    ui.sidebar.open(chats.to_vec());
+    let result = ui.key(key(K::Enter)).unwrap();
+    assert_eq!(result.as_deref(), Some("/resume new"));
+}
+
+#[test]
+fn switching_sessions_never_reuses_project_input() {
+    let mut ui = Ui::default();
+    let key = |key| Event::Key(event::KeyEvent::new(key, M::NONE));
+    ui.key(Event::Paste("/exec pwd".into())).unwrap();
+    ui.key(key(K::Enter)).unwrap();
+    ui.key(Event::Paste("draft".into())).unwrap();
+    ui.reset_editor();
+    assert!(ui.input.is_empty());
+    ui.key(key(K::Up)).unwrap();
+    assert!(ui.input.is_empty());
 }
