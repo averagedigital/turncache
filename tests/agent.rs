@@ -679,3 +679,309 @@ fn no_model_is_not_an_inference_attempt() {
     assert_eq!(end["reason"], "error");
     assert_eq!(end["calls"], 0);
 }
+
+#[test]
+fn disconnected_stream_retains_full_answer_without_executing_partial_actions() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let partial = format!("answer BEGIN {} END", "я".repeat(5000));
+    let expected = partial[7..].to_string();
+    let worker = thread::spawn(move || {
+        for text in [partial, "touch unexpected".to_string()] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let len = reader
+                .by_ref()
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|s| !s.is_empty())
+                .filter_map(|s| {
+                    s.to_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|n| n.parse::<usize>().unwrap())
+                })
+                .last()
+                .unwrap();
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            let event = json!({"type":"response.output_text.delta","delta":text});
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 90000\r\nConnection: close\r\n\r\ndata: {event}\n\n").unwrap();
+        }
+    });
+    let out = terminal(
+        home.path(),
+        "first\nsecond\n/save rescue\n/quit\n",
+        &["--endpoint", &endpoint, "--model", "test", "--autonomous"],
+    );
+    worker.join().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(&expected) && stdout.contains("Incomplete"),
+        "missing partial answer"
+    );
+    assert!(!home.path().join("unexpected").exists());
+    let saved = std::fs::read_to_string(
+        home.path()
+            .join(".local/share/turncache/rescue/history.json"),
+    )
+    .unwrap();
+    assert!(saved.contains(&expected));
+}
+
+#[test]
+fn mixed_answer_is_never_executed_as_a_shell_command() {
+    let (out, _) = run(
+        vec!["note test\necho unwanted\nanswer # Report\nbody"],
+        "y\n",
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Report"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("[y/N]"));
+}
+
+#[test]
+fn interactive_autosave_survives_restart_and_keeps_results() {
+    let home = tempfile::tempdir().unwrap();
+    let first = terminal(
+        home.path(),
+        "/exec quiet echo mango\n/exec remember r1:1-1\n/quit\n",
+        &["--autonomous"],
+    );
+    assert!(first.status.success());
+    let listing = terminal(home.path(), "/sessions\n/quit\n", &[]);
+    let stdout = String::from_utf8(listing.stdout).unwrap();
+    let name = stdout
+        .lines()
+        .find(|line| line.starts_with("auto-"))
+        .expect("no automatic session");
+    assert!(
+        home.path()
+            .join(".local/share/turncache")
+            .join(name)
+            .join("r1")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    let restored = terminal(
+        home.path(),
+        &format!("/resume {name}\n/history r1\n/logs r1\n/memory\n/quit\n"),
+        &[],
+    );
+    let text = String::from_utf8(restored.stdout).unwrap();
+    assert!(
+        text.contains("echo mango") && text.matches("mango").count() >= 3,
+        "{text}"
+    );
+}
+
+#[test]
+fn crash_during_stream_recovers_text_but_never_runs_it() {
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .args(["--endpoint", &endpoint, "--model", "test", "--autonomous"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"audit\n").unwrap();
+    let start = Instant::now();
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    };
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut request = [0; 4096];
+    assert!(socket.read(&mut request).unwrap() > 0);
+    let event = json!({"type":"response.output_text.delta","delta":"answer recovered draft"});
+    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 90000\r\n\r\ndata: {event}\n\n").unwrap();
+    let root = home.path().join(".local/share/turncache");
+    let name = loop {
+        if let Some(dir) = std::fs::read_dir(&root).unwrap().flatten().find(|e| {
+            e.file_name().to_string_lossy().starts_with("auto-")
+                && std::fs::read_to_string(e.path().join("checkpoint"))
+                    .unwrap_or_default()
+                    .contains("recovered draft")
+        }) {
+            break dir.file_name().into_string().unwrap();
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("draft never reached disk");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let out = terminal(
+        home.path(),
+        &format!("/resume {name}\n/save recovered\n/quit\n"),
+        &[],
+    );
+    assert!(out.status.success());
+    let history = std::fs::read_to_string(root.join("recovered/history.json")).unwrap();
+    assert!(history.contains("recovered draft") && history.contains("Incomplete"));
+}
+
+#[test]
+fn shell_and_answer_in_one_reply_is_rejected_before_approval() {
+    for reply in [
+        "echo unwanted\nanswer # Report\nbody",
+        "note x\necho unwanted\nanswer\n# Report",
+    ] {
+        let (out, _) = run(vec![reply], "n\n");
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Report") && !err.contains("[y/N]"), "{err}");
+    }
+}
+
+#[test]
+fn switching_saved_projects_changes_directory_without_confirming_navigation() {
+    let home = tempfile::tempdir().unwrap();
+    let other = home.path().join("second");
+    std::fs::create_dir(&other).unwrap();
+    terminal(
+        home.path(),
+        "/exec quiet echo mango\n/save original\n/quit\n",
+        &["--autonomous"],
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .current_dir(&other)
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"/exec pwd\ny\n/resume original\n/exec pwd\ny\n/resume original\n/logs r1\n/quit\n",
+        )
+        .unwrap();
+    let text = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(
+        !text.contains("Switch project")
+            && !text.contains("Switch sessions")
+            && text.matches("[y/N]").count() == 2
+            && text.contains("mango"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|s| s == other.canonicalize().unwrap().to_string_lossy())
+    );
+    assert!(
+        text.lines()
+            .any(|s| s == home.path().canonicalize().unwrap().to_string_lossy())
+    );
+}
+
+#[test]
+fn parallel_overlaps_in_order_and_handles_failure() {
+    let (out, p) = run(
+        vec![
+            "parallel\nfor i in {1..100}; do if test -f flag; then echo first; exit 0; fi; sleep .01; done; exit 9\ntouch flag; echo second; exit 7\nquiet echo hidden",
+            "answer done",
+        ],
+        "y\ny\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let v = state(&p[1]);
+    assert_eq!(
+        v["outputs"],
+        json!([{"source":"r1","text":"first\n"},{"source":"r2","text":"second\n"}])
+    );
+    assert_eq!(v["catalog"][1]["exit"], 7);
+    assert_eq!(v["catalog"][2]["id"], "r3");
+    assert!(!p[1].contains("hidden"));
+}
+
+#[test]
+fn parallel_approves_the_entire_group_before_spawning() {
+    let home = tempfile::tempdir().unwrap();
+    let out = terminal(home.path(), "/exec parallel touch marker\nn\n/quit\n", &[]);
+    assert!(!home.path().join("marker").exists());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("r1  ·"));
+    let (out, _) = run(vec!["parallel\necho first\necho second"], "y\nn\n");
+    assert!(!out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("r1  ·"));
+}
+
+#[test]
+fn signal_and_binary_outputs_keep_ids_and_are_reusable() {
+    let (out, p) = run(
+        vec![
+            "printf 'before\\n'; kill -TERM $$",
+            "printf '\\377'",
+            "wc -c < \"$r2\"; cat \"$r1\"",
+            "catalog r1",
+            "answer done",
+        ],
+        "y\ny\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(state(&p[1])["catalog"][0]["signal"], 15);
+    assert!(state(&p[2])["catalog"][1]["display_error"].is_string());
+    let v = state(&p[3]);
+    assert_eq!(
+        v["outputs"][0]["text"].as_str().unwrap().trim(),
+        "1\nbefore"
+    );
+    assert_eq!(state(&p[4])["outputs"][0]["catalog"][0]["id"], "r1");
+}
+
+#[test]
+fn local_catalog_shows_requested_page_without_model() {
+    let home = tempfile::tempdir().unwrap();
+    let out = terminal(
+        home.path(),
+        "/exec quiet echo mango\n/exec catalog r1\n/quit\n",
+        &["--autonomous"],
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("\"id\": \"r1\""), "{text}");
+}
+
+#[test]
+fn archived_failure_in_a_large_quiet_batch_remains_visible() {
+    let (out, p) = run(
+        vec![
+            "batch\nquiet exit 7\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :\nquiet :",
+            "answer ok",
+        ],
+        &"y\n".repeat(17),
+    );
+    assert!(out.status.success());
+    assert_eq!(state(&p[1])["archived_errors"][0]["id"], "r1");
+    assert_eq!(state(&p[1])["archived_errors"][0]["exit"], 7);
+}
+
+#[test]
+fn batch_returns_catalog_to_model_alongside_other_results() {
+    let (out, p) = run(
+        vec![
+            "batch\nquiet echo first\ncatalog r1\necho last",
+            "answer done",
+        ],
+        "y\ny\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let v = state(&p[1]);
+    assert_eq!(v["outputs"][0]["catalog"][0]["id"], "r1");
+    assert_eq!(v["outputs"][1]["text"], "last\n");
+}
