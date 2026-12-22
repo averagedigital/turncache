@@ -273,3 +273,95 @@ fn stale_edits_fail_closed() {
         "{out:?}"
     );
 }
+
+#[test]
+fn interactive_session_can_be_saved_and_resumed_without_a_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_ui = |commands: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env_remove("TURNCACHE_MODEL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(commands.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let first =
+        run_ui("/help\n/exec quiet echo mango\ny\n/exec remember r1:1-1\n/save demo\n/quit\n");
+    assert!(first.contains("/jobs") && first.contains("demo"), "{first}");
+    let second = run_ui("/sessions\n/resume demo\n/logs r1\n/memory\n/exec again r1\ny\n/quit\n");
+    assert!(
+        second.contains("mango") && second.contains("m1") && second.contains("r2"),
+        "{second}"
+    );
+}
+
+#[test]
+fn unfinished_job_is_terminated_on_exit() {
+    let (out, p) = run(vec!["bg sleep 60", "answer done"], "y\n");
+    assert!(out.status.success(), "{out:?}");
+    let pid = state(&p[1])["jobs"]["j1"]["pid"].as_u64().unwrap();
+    assert!(
+        !Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn interactive_errors_recover_without_losing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turncache"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/exec note keep\n/exec echo unsafe\nn\n/memory\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let screen = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        screen.contains("declined") && screen.contains("keep") && !screen.contains('\x1b'),
+        "{screen}"
+    );
+}
+
+#[test]
+fn edit_success_is_visible_for_one_turn() {
+    let (out, p) = run(
+        vec![
+            "read demo.txt",
+            "replace r1:1-1 <<'END'\nx\nEND",
+            "note complete",
+            "answer ok",
+        ],
+        "y\ny\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(state(&p[2])["outputs"][0]["edited"], "r1:1-1");
+    assert_eq!(state(&p[2])["outputs"][0]["path"], "demo.txt");
+    assert_eq!(state(&p[3])["outputs"], json!([]));
+}
